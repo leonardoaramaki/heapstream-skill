@@ -1,0 +1,228 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+# Cancel in-progress runs on the same ref (except for tags, which we want to
+# always finish so releases publish).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Python: syntax + lint across the versions declared in package.json
+  # (engines.python >=3.8). Driver and core/ both get checked.
+  # ---------------------------------------------------------------------------
+  python:
+    name: python (${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.8', '3.11', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Compile-check all Python sources
+        run: python -m compileall -q heapstream.py core
+
+      - name: Install ruff
+        run: pip install ruff==0.6.9
+
+      # Conservative ruleset: real syntax/undefined-name errors only.
+      # Tighten later by adding a ruff config in the repo.
+      - name: ruff (errors only)
+        run: ruff check --select=E9,F63,F7,F82 heapstream.py core
+
+  # ---------------------------------------------------------------------------
+  # Skill manifest sanity: package.json parses, SKILL.md has valid frontmatter,
+  # and every path listed in package.json `files` actually exists.
+  # ---------------------------------------------------------------------------
+  manifest:
+    name: validate skill manifest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: package.json parses
+        run: node -e "JSON.parse(require('fs').readFileSync('package.json','utf8'))"
+
+      - name: package.json `files` all exist
+        run: |
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json","utf8"));
+            const missing = (pkg.files || []).filter(f => !fs.existsSync(f.replace(/\/$/, "")));
+            if (missing.length) { console.error("Missing:", missing); process.exit(1); }
+            console.log("OK:", pkg.files.length, "entries present");
+          '
+
+      - name: SKILL.md frontmatter parses
+        run: |
+          python - <<'PY'
+          import re, sys, pathlib
+          src = pathlib.Path("SKILL.md").read_text()
+          m = re.match(r"^---\n(.*?)\n---\n", src, re.DOTALL)
+          if not m:
+              sys.exit("SKILL.md missing YAML frontmatter")
+          body = m.group(1)
+          # Minimal parse: required keys = name, description
+          keys = dict(
+              line.split(":", 1) for line in body.splitlines() if ":" in line
+          )
+          for required in ("name", "description"):
+              if required not in keys:
+                  sys.exit(f"SKILL.md frontmatter missing `{required}`")
+          print("OK: name =", keys["name"].strip())
+          PY
+
+  # ---------------------------------------------------------------------------
+  # Native: cross-compile libheapstream.so for each Android ABI we ship.
+  # On every push/PR — catches NDK breakage early. Artifacts are uploaded so
+  # the `release` job can pick them up on tag builds.
+  # ---------------------------------------------------------------------------
+  native:
+    name: native (${{ matrix.abi }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a, x86_64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Android NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r26d
+          add-to-path: false
+
+      - name: Build libheapstream.so for ${{ matrix.abi }}
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          chmod +x jvmti/build.sh
+          jvmti/build.sh ${{ matrix.abi }}
+
+      - name: Verify output is an ELF shared object
+        run: |
+          so="jvmti/build/${{ matrix.abi }}/libheapstream.so"
+          test -f "$so" || { echo "Missing $so"; exit 1; }
+          file "$so"
+          file "$so" | grep -q 'ELF .* shared object'
+
+      - name: Upload .so artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libheapstream-${{ matrix.abi }}
+          path: jvmti/build/${{ matrix.abi }}/libheapstream.so
+          if-no-files-found: error
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # npm pack dry-run on every tag — confirms the published tarball is well
+  # formed and that everything in package.json `files` is actually packaged.
+  # ---------------------------------------------------------------------------
+  publish-dry-run:
+    name: npm pack (dry-run)
+    needs: [python, manifest]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: npm pack
+        run: npm pack --json | tee npm-pack.json
+
+      - name: Upload tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-tarball
+          path: '*.tgz'
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Release: on `v*` tags, gather the per-ABI .so artifacts into a single
+  # prebuilt-libs tarball and create a GitHub Release with the npm tarball.
+  # Lets non-NDK users grab a ready-to-use libheapstream.so per ABI.
+  # ---------------------------------------------------------------------------
+  release:
+    name: release (prebuilt libs)
+    needs: [native, publish-dry-run]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download per-ABI .so artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: libheapstream-*
+          merge-multiple: false
+
+      - name: Download npm tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: npm-tarball
+          path: npm-tarball
+
+      - name: Assemble prebuilt-libs archive
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          stage="heapstream-prebuilt-${tag}"
+          mkdir -p "$stage"
+          # artifacts/libheapstream-<abi>/libheapstream.so → $stage/<abi>/libheapstream.so
+          for d in artifacts/libheapstream-*; do
+            abi="${d##*libheapstream-}"
+            mkdir -p "$stage/$abi"
+            cp "$d/libheapstream.so" "$stage/$abi/libheapstream.so"
+          done
+          # Provenance
+          {
+            echo "heapstream prebuilt JVMTI agents — $tag"
+            echo "Built from: $GITHUB_SHA"
+            echo "NDK:        r26d"
+            echo "Platform:   android-26 (CMAKE_BUILD_TYPE=Release, stripped)"
+            echo
+            echo "Layout:"
+            (cd "$stage" && find . -type f | sort)
+          } > "$stage/README.txt"
+
+          tar -czf "${stage}.tar.gz" "$stage"
+          (cd "$stage" && zip -r "../${stage}.zip" .)
+          sha256sum "${stage}.tar.gz" "${stage}.zip" npm-tarball/*.tgz > SHA256SUMS.txt
+          ls -lh "${stage}.tar.gz" "${stage}.zip" SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            heapstream-prebuilt-*.tar.gz
+            heapstream-prebuilt-*.zip
+            npm-tarball/*.tgz
+            SHA256SUMS.txt
