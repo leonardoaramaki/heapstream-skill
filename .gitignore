@@ -1,0 +1,20 @@
+# Native agent build artifacts
+jvmti/build/
+*.so
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# OS
+.DS_Store
+
+# npm
+node_modules/
+*.tgz
