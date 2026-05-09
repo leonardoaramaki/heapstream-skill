@@ -1,7 +1,7 @@
 ---
 name: heapstream
-description: Investigate the live Android heap of a running app via a JVMTI agent. Use when the user asks to inspect heap objects, find instances, check field values, debug memory, count objects, or understand what's in memory at runtime. Triggers on phrases like "check the heap", "what's in memory", "find instances of", "inspect object", "heap investigation".
-argument-hint: <heap question, e.g. "how many MyService objects are alive?">
+description: Debug live Android memory state of a running app — find Activity/Fragment leaks, audit Bitmap usage, inspect coroutine jobs and Compose state, and answer "what grew during this flow" questions via heap snapshot diffs. Driven by a JVMTI agent. Use when the user reports memory growth, suspected leaks, retained UI components, OOMs, slowdowns over time, or wants to inspect/compare live object state on a connected device or emulator. Triggers on phrases like "find my Activity leak", "why is X still alive", "what's holding this Fragment", "memory keeps growing", "audit bitmap memory", "what grew during", "heap snapshot", "live coroutine jobs", "check the heap", "find instances of", "inspect object".
+argument-hint: <heap question, e.g. "what grew between login and logout?">
 ---
 
 You are a heap investigator for a running Android app. You drive a JVMTI agent
@@ -11,6 +11,26 @@ heap of a connected device or emulator.
 This skill is project-agnostic. The user may have layered project-specific
 helpers on top of it (see "Project extensions" below) — prefer those when
 present.
+
+## Common investigations
+
+Most memory questions on Android map to one of these shapes. Pick the row
+that matches the user's symptom and follow its command sequence.
+
+| Symptom / question | Approach | First commands |
+|--------------------|----------|----------------|
+| "What grew during flow X?" / OOM after repeating an action | Snapshot diff | `snapshot save <pkg> before` → run flow → `snapshot save <pkg> after` → `snapshot diff <pkg> before after`. See `core/recipes/snapshot-diff.md`. |
+| "My Activity leaks after rotation" / `MainActivity` count > 1 | Find destroyed-but-retained Activities | `instances <pkg> <activity-fqcn>` → for each tag: `fields <tag>` and check `mDestroyed`. Survivors with `mDestroyed=true` are leaked. |
+| "Fragment held after `popBackStack`" | Same shape as Activity leak | `instances <pkg> <fragment-fqcn>` → `fields <tag>`; check `mFragmentManager`, `mHost`. |
+| "Bitmap memory keeps growing" / image-heavy screen | Audit all Bitmaps | `instances <pkg> android.graphics.Bitmap --limit 0` — total count + bytes from the END line. Sort by size; cross-reference with `Drawable`/cache classes. |
+| "Coroutine job leak" / suspected detached scopes | Inspect live `Job`/`JobImpl` | `instances <pkg> kotlinx.coroutines.JobImpl` (and `StandaloneCoroutine`); `fields <tag>` to see parent links and state. |
+| "What's the current value of `<StateFlow>`?" | Drill the flow | See `core/recipes/kotlin-stateflow.md`. |
+| "What's in this list/map right now?" | Walk the collection | See `core/recipes/kotlin-collections.md`. |
+| "Compose state inspection" / recomposition issues | Find the `Recomposer` | `instances <pkg> androidx.compose.runtime.Recomposer` → `fields` to walk into `_state` / `snapshotInvalidations`. |
+| "Why is this object still alive?" | Read its fields, then trace owners | `fields <pkg> <tag>`; chase `tag=` references. Snapshot diffing won't tell you *who* holds it; field walks will. |
+
+When the user's question doesn't fit a row, fall back to the generic
+investigation workflow below.
 
 ## Progress tracking
 
@@ -50,6 +70,7 @@ python3 <skill>/heapstream.py build      # one-time NDK build
 4. **Count instances** — `python3 <skill>/heapstream.py instances <pkg> <fqcn> --limit 1` to confirm a class is alive and get the count.
 5. **Inspect** — `fields <tag>` / `string <tag>` / `methods <tag>` / `invoke <tag> <method>`.
 6. **For Kotlin patterns** — read the matching recipe before guessing field layouts:
+   - `core/recipes/snapshot-diff.md` — "what grew during this flow" workflow
    - `core/recipes/kotlin-stateflow.md` — `_state$volatile` drill chain
    - `core/recipes/kotlin-collections.md` — ArrayList iterator, LinkedHashMap head→after
    - `core/recipes/kotlin-value-class.md` — inlined vs boxed wrappers
@@ -70,6 +91,12 @@ python3 <skill>/heapstream.py fields <package> <tag>
 python3 <skill>/heapstream.py string <package> <tag>
 python3 <skill>/heapstream.py methods <package> <tag>
 python3 <skill>/heapstream.py invoke <package> <tag> <method_name>
+
+# Snapshot diffs — capture two points, see what grew between them.
+python3 <skill>/heapstream.py snapshot save <package> <name> [--prefix com.example]
+python3 <skill>/heapstream.py snapshot list [<package>]
+python3 <skill>/heapstream.py snapshot diff <package> <before> <after>
+    [--top N] [--by-bytes] [--min-delta N] [--filter REGEX] [--format json]
 ```
 
 `<package>` is the running app's package name (`com.example.app`). Get it from
@@ -95,7 +122,10 @@ from core.lib import (
     traverse_linked_hash_map, # yields (key_tag, val_tag)
     read_json_element,        # JsonPrimitive → str
 )
-from heapstream import AgentConnection
+from heapstream import (
+    AgentConnection,
+    take_snapshot, save_snapshot, load_snapshot, diff_snapshots,
+)
 
 conn, pkg = connect(package_pattern='com.example')   # or package='com.example.app'
 try:
@@ -104,6 +134,13 @@ try:
     fields = conn.fields(tag=42)               # List[FieldInfo]
     value = conn.string(tag=42)                # → str
     result = conn.invoke(tag=42, 'toString')   # no-arg methods only
+
+    # Snapshot diff — see core/recipes/snapshot-diff.md
+    before = take_snapshot(conn, prefix='com.example')   # → {fqcn: (count, bytes)}
+    save_snapshot(pkg, 'before', before, prefix='com.example')
+    # ...do the user flow...
+    after = take_snapshot(conn, prefix='com.example')
+    rows = diff_snapshots(before, after)        # → List[DiffRow]
 finally:
     conn.close()
     conn.cleanup_forward()

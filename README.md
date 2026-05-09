@@ -71,6 +71,12 @@ python3 $HS fields    $PKG <tag>
 python3 $HS string    $PKG <tag>
 python3 $HS methods   $PKG <tag>
 python3 $HS invoke    $PKG <tag> toString
+
+# "What grew during this flow?" — snapshot diff
+python3 $HS snapshot save $PKG before --prefix com.example
+# …run the suspected flow a few times…
+python3 $HS snapshot save $PKG after  --prefix com.example
+python3 $HS snapshot diff $PKG before after
 ```
 
 ### Python API

@@ -35,6 +35,7 @@ Requirements:
 """
 
 import argparse
+import json
 import os
 import platform
 import re
@@ -44,8 +45,9 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 
 # ──────────────────────────────────────────────────────────────
@@ -419,6 +421,126 @@ class AgentConnection:
 
 
 # ──────────────────────────────────────────────────────────────
+# Snapshots
+# ──────────────────────────────────────────────────────────────
+SNAPSHOT_SCHEMA_VERSION = 1
+
+
+def _snapshot_dir(package: str) -> Path:
+    """Per-package snapshot directory. Override base with HEAPSTREAM_HOME."""
+    base = Path(os.environ.get(
+        "HEAPSTREAM_HOME",
+        Path.home() / ".cache" / "heapstream",
+    ))
+    return base / "snapshots" / package
+
+
+def _snapshot_path(package: str, name: str) -> Path:
+    return _snapshot_dir(package) / f"{name}.json"
+
+
+def take_snapshot(
+    conn: "AgentConnection",
+    prefix: Optional[str] = None,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+) -> Dict[str, Tuple[int, int]]:
+    """Walk every loaded class (optionally filtered by `prefix`) and record
+    (count, total_bytes) per FQCN.
+
+    Tags are not stable across attaches, so snapshots store class-level
+    aggregates only. That's enough for "what grew between A and B" diffs.
+
+    `progress_cb(done, total, fqcn)` is called after each class.
+    """
+    classes = conn.list_classes(prefix=prefix)
+    out: Dict[str, Tuple[int, int]] = {}
+    for i, fqcn in enumerate(classes):
+        try:
+            # limit=1 keeps the wire payload tiny; we only need totals from END
+            _, total_count, total_bytes = conn.instances(fqcn, limit=1)
+        except RuntimeError:
+            # Some classes (arrays, primitives, agent-internals) may error.
+            # Skip rather than abort the whole snapshot.
+            continue
+        if total_count > 0:
+            out[fqcn] = (total_count, total_bytes)
+        if progress_cb is not None:
+            progress_cb(i + 1, len(classes), fqcn)
+    return out
+
+
+def save_snapshot(
+    package: str,
+    name: str,
+    data: Dict[str, Tuple[int, int]],
+    prefix: Optional[str] = None,
+) -> Path:
+    """Persist a snapshot to disk. Returns the file path."""
+    path = _snapshot_path(package, name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": SNAPSHOT_SCHEMA_VERSION,
+        "package": package,
+        "captured_at": datetime.now(timezone.utc)
+            .replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "prefix": prefix,
+        "classes": {k: list(v) for k, v in sorted(data.items())},
+    }
+    path.write_text(json.dumps(payload, indent=2))
+    return path
+
+
+def load_snapshot(package: str, name: str) -> Dict:
+    """Load a snapshot file. Returns the full payload dict."""
+    path = _snapshot_path(package, name)
+    if not path.exists():
+        raise FileNotFoundError(f"No snapshot '{name}' for {package} at {path}")
+    payload = json.loads(path.read_text())
+    if payload.get("version") != SNAPSHOT_SCHEMA_VERSION:
+        raise RuntimeError(
+            f"Snapshot {path} has version {payload.get('version')}, "
+            f"expected {SNAPSHOT_SCHEMA_VERSION}"
+        )
+    return payload
+
+
+@dataclass
+class DiffRow:
+    fqcn: str
+    before_count: int
+    after_count: int
+    before_bytes: int
+    after_bytes: int
+
+    @property
+    def delta_count(self) -> int:
+        return self.after_count - self.before_count
+
+    @property
+    def delta_bytes(self) -> int:
+        return self.after_bytes - self.before_bytes
+
+
+def diff_snapshots(
+    before: Dict[str, Tuple[int, int]],
+    after: Dict[str, Tuple[int, int]],
+) -> List[DiffRow]:
+    """Return one DiffRow per FQCN whose (count, bytes) changed."""
+    keys = set(before) | set(after)
+    rows: List[DiffRow] = []
+    for k in keys:
+        b_count, b_bytes = before.get(k, (0, 0))
+        a_count, a_bytes = after.get(k, (0, 0))
+        if (b_count, b_bytes) != (a_count, a_bytes):
+            rows.append(DiffRow(
+                fqcn=k,
+                before_count=b_count, after_count=a_count,
+                before_bytes=b_bytes, after_bytes=a_bytes,
+            ))
+    return rows
+
+
+# ──────────────────────────────────────────────────────────────
 # Display helpers
 # ──────────────────────────────────────────────────────────────
 
@@ -638,6 +760,164 @@ def cmd_invoke(args: argparse.Namespace) -> None:
 
 
 # ──────────────────────────────────────────────────────────────
+# Snapshot CLI
+# ──────────────────────────────────────────────────────────────
+
+def cmd_snapshot_save(args: argparse.Namespace) -> None:
+    conn = _connect_or_die(args)
+    try:
+        scope = f"prefix={args.prefix}" if args.prefix else "full heap"
+        print(f"{C.CYAN}Capturing snapshot '{args.name}' ({scope})...{C.RESET}")
+
+        last_print = [0.0]
+
+        def progress(done: int, total: int, fqcn: str) -> None:
+            now = time.monotonic()
+            # Throttle redraws to ~10 Hz so we don't drown the terminal.
+            if now - last_print[0] < 0.1 and done != total:
+                return
+            last_print[0] = now
+            short = fqcn if len(fqcn) <= 60 else "…" + fqcn[-59:]
+            sys.stderr.write(
+                f"\r{C.DIM}  [{done}/{total}] {short:<60}{C.RESET}"
+            )
+            sys.stderr.flush()
+
+        data = take_snapshot(conn, prefix=args.prefix, progress_cb=progress)
+        sys.stderr.write("\r" + " " * 80 + "\r")
+        sys.stderr.flush()
+
+        path = save_snapshot(args.package, args.name, data, prefix=args.prefix)
+        total_objs = sum(c for c, _ in data.values())
+        total_bytes = sum(b for _, b in data.values())
+        print(f"{C.GREEN}Saved {len(data)} classes / {total_objs} objects / "
+              f"{fmt_bytes(total_bytes)} → {path}{C.RESET}")
+    finally:
+        conn.close()
+        conn.cleanup_forward()
+
+
+def cmd_snapshot_list(args: argparse.Namespace) -> None:
+    base = _snapshot_dir(args.package) if args.package else \
+        Path(os.environ.get(
+            "HEAPSTREAM_HOME",
+            Path.home() / ".cache" / "heapstream",
+        )) / "snapshots"
+
+    if not base.exists():
+        print(f"{C.DIM}No snapshots in {base}{C.RESET}")
+        return
+
+    if args.package:
+        files = sorted(base.glob("*.json"))
+        if not files:
+            print(f"{C.DIM}No snapshots for {args.package}{C.RESET}")
+            return
+        print(f"{C.BOLD}Snapshots for {args.package}:{C.RESET}")
+        for f in files:
+            try:
+                payload = json.loads(f.read_text())
+                ts = payload.get("captured_at", "?")
+                cls = len(payload.get("classes", {}))
+                pfx = payload.get("prefix") or "(full)"
+                print(f"  {f.stem:<24}  {ts}  {cls} classes  {pfx}")
+            except (OSError, json.JSONDecodeError) as e:
+                print(f"  {f.stem:<24}  {C.RED}corrupt: {e}{C.RESET}")
+    else:
+        # List all packages
+        packages = sorted(p.name for p in base.iterdir() if p.is_dir())
+        if not packages:
+            print(f"{C.DIM}No snapshots in {base}{C.RESET}")
+            return
+        for pkg in packages:
+            count = len(list((base / pkg).glob("*.json")))
+            print(f"  {pkg:<40}  {count} snapshot(s)")
+
+
+def cmd_snapshot_diff(args: argparse.Namespace) -> None:
+    before_payload = load_snapshot(args.package, args.before)
+    after_payload = load_snapshot(args.package, args.after)
+
+    def to_pairs(payload: Dict) -> Dict[str, Tuple[int, int]]:
+        return {k: tuple(v) for k, v in payload["classes"].items()}
+
+    before = to_pairs(before_payload)
+    after = to_pairs(after_payload)
+    rows = diff_snapshots(before, after)
+
+    if args.filter:
+        pat = re.compile(args.filter)
+        rows = [r for r in rows if pat.search(r.fqcn)]
+
+    rows = [r for r in rows if abs(r.delta_count) >= args.min_delta]
+
+    if not rows:
+        print(f"{C.GREEN}No changes between '{args.before}' and "
+              f"'{args.after}'.{C.RESET}")
+        return
+
+    if args.by_bytes:
+        rows.sort(key=lambda r: abs(r.delta_bytes), reverse=True)
+    else:
+        # Primary: |delta_count|, tiebreak: |delta_bytes|
+        rows.sort(key=lambda r: (abs(r.delta_count), abs(r.delta_bytes)),
+                  reverse=True)
+
+    if args.format == "json":
+        print(json.dumps([
+            {
+                "fqcn": r.fqcn,
+                "before_count": r.before_count, "after_count": r.after_count,
+                "before_bytes": r.before_bytes, "after_bytes": r.after_bytes,
+                "delta_count": r.delta_count, "delta_bytes": r.delta_bytes,
+            }
+            for r in rows[:args.top]
+        ], indent=2))
+        return
+
+    shown = rows[:args.top]
+    fqcn_w = min(60, max(len(r.fqcn) for r in shown))
+
+    def color_delta_int(n: int) -> str:
+        if n > 0:
+            return f"{C.RED}+{n}{C.RESET}"
+        if n < 0:
+            return f"{C.GREEN}{n}{C.RESET}"
+        return f"{C.DIM}0{C.RESET}"
+
+    def color_delta_bytes(n: int) -> str:
+        s = fmt_bytes(n) if n != 0 else "0 B"
+        if n > 0:
+            return f"{C.RED}+{s}{C.RESET}"
+        if n < 0:
+            return f"{C.GREEN}{s}{C.RESET}"
+        return f"{C.DIM}{s}{C.RESET}"
+
+    print(f"{C.BOLD}{'FQCN':<{fqcn_w}}  {'Δcount':>10}  {'count':>14}  "
+          f"{'Δbytes':>14}  {'bytes':>22}{C.RESET}")
+    print("─" * fqcn_w + "  " + "─" * 10 + "  " + "─" * 14 + "  "
+          + "─" * 14 + "  " + "─" * 22)
+    for r in shown:
+        fqcn = r.fqcn if len(r.fqcn) <= fqcn_w else "…" + r.fqcn[-(fqcn_w - 1):]
+        count_pair = f"{r.before_count}→{r.after_count}"
+        bytes_pair = f"{fmt_bytes(r.before_bytes)}→{fmt_bytes(r.after_bytes)}"
+        # Pad with raw width since the colored deltas include ANSI codes.
+        d_count = color_delta_int(r.delta_count)
+        d_bytes = color_delta_bytes(r.delta_bytes)
+        d_count_pad = " " * max(0, 10 - len(str(r.delta_count)) - (1 if r.delta_count > 0 else 0))
+        d_bytes_pad = " " * max(0, 14 - len(fmt_bytes(r.delta_bytes)) - (1 if r.delta_bytes > 0 else 0))
+        print(f"{fqcn:<{fqcn_w}}  {d_count_pad}{d_count}  {count_pair:>14}  "
+              f"{d_bytes_pad}{d_bytes}  {bytes_pair:>22}")
+
+    hidden = len(rows) - len(shown)
+    summary = (f"{len(rows)} changed classes, showing top {len(shown)}"
+               + (f" (use --top {len(rows)} for all)" if hidden else ""))
+    print(f"\n{C.DIM}{summary}{C.RESET}")
+    print(f"{C.DIM}before: {before_payload['captured_at']}  "
+          f"after: {after_payload['captured_at']}{C.RESET}")
+
+
+# ──────────────────────────────────────────────────────────────
 # Main
 # ──────────────────────────────────────────────────────────────
 def _add_common_args(parser: argparse.ArgumentParser) -> None:
@@ -699,9 +979,69 @@ def main():
     p_invoke.add_argument("tag", type=int, help="Object tag")
     p_invoke.add_argument("method", help="Method name (no-arg only)")
 
+    # snapshot
+    p_snap = sub.add_parser(
+        "snapshot",
+        help="Capture/list/diff per-class heap snapshots",
+        description=(
+            "Snapshots record (count, bytes) per FQCN at a moment in time. "
+            "Take one before a user flow, one after, then diff to see what grew."
+        ),
+    )
+    snap_sub = p_snap.add_subparsers(dest="snapshot_command", required=True)
+
+    p_snap_save = snap_sub.add_parser("save", help="Capture a heap snapshot")
+    _add_common_args(p_snap_save)
+    p_snap_save.add_argument("name", help="Snapshot name (e.g. 'before', 'after-login')")
+    p_snap_save.add_argument(
+        "--prefix", type=str, default=None,
+        help="Only snapshot classes whose FQCN starts with this prefix "
+             "(faster; e.g. 'com.example'). Default: full heap.",
+    )
+
+    p_snap_list = snap_sub.add_parser("list", help="List saved snapshots")
+    p_snap_list.add_argument(
+        "package", nargs="?", default=None,
+        help="Show snapshots for a specific package (omit for all packages)",
+    )
+
+    p_snap_diff = snap_sub.add_parser(
+        "diff", help="Compare two snapshots; show what grew/shrank/appeared"
+    )
+    p_snap_diff.add_argument("package", help="Android package name")
+    p_snap_diff.add_argument("before", help="Earlier snapshot name")
+    p_snap_diff.add_argument("after", help="Later snapshot name")
+    p_snap_diff.add_argument(
+        "--top", type=int, default=30,
+        help="Show top N rows by absolute delta (default: 30)",
+    )
+    p_snap_diff.add_argument(
+        "--by-bytes", action="store_true",
+        help="Sort by byte delta instead of count delta",
+    )
+    p_snap_diff.add_argument(
+        "--min-delta", type=int, default=1,
+        help="Hide rows where |Δcount| is below this (default: 1)",
+    )
+    p_snap_diff.add_argument(
+        "--filter", type=str, default=None,
+        help="Regex; only show FQCNs that match",
+    )
+    p_snap_diff.add_argument(
+        "--format", choices=["table", "json"], default="table",
+        help="Output format (default: table)",
+    )
+
     args = parser.parse_args()
 
-    if args.command != "build":
+    # Subcommands that don't need a device: build, snapshot list, snapshot diff.
+    needs_device = True
+    if args.command == "build":
+        needs_device = False
+    if args.command == "snapshot" and args.snapshot_command in ("list", "diff"):
+        needs_device = False
+
+    if needs_device:
         if not shutil.which("adb"):
             print(f"{C.RED}Error: adb not found in PATH{C.RESET}")
             sys.exit(1)
@@ -710,6 +1050,14 @@ def main():
         except Exception:
             print(f"{C.RED}Error: no adb device connected{C.RESET}")
             sys.exit(1)
+
+    if args.command == "snapshot":
+        {
+            "save": cmd_snapshot_save,
+            "list": cmd_snapshot_list,
+            "diff": cmd_snapshot_diff,
+        }[args.snapshot_command](args)
+        return
 
     {
         "build":     cmd_build,
