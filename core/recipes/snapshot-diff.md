@@ -6,14 +6,26 @@ it by aggregating per-class counts at two points in time and diffing.
 
 ## When to use
 
-- Repro: do a flow, suspect it leaks (login → logout, open screen → close it,
-  push a list item → pop it).
-- Symptoms: monotonic memory growth on each repetition, retained Activities,
-  bitmap counts climbing, app feels slower over time.
-- You don't yet know *which* class is leaking.
+Snapshot diff is for **unknown leaks** — you don't yet know which class is
+the culprit. If you already suspect one, **skip snapshots entirely** and go
+straight to:
 
-If you already suspect a class, skip snapshots and go straight to
-`instances <pkg> <fqcn>` + `fields <tag>`.
+```bash
+python3 $HS instances <pkg> <suspected.fqcn>      # is it on the heap?
+python3 $HS fields    <pkg> <tag>                  # mDestroyed=true?
+python3 $HS retainers <pkg> <tag>                  # who's holding it?
+```
+
+That path is instant — no flow repetition, no `--min-delta` tuning, no waiting
+on full-heap snapshots. Use snapshot diff only when you can't name the class.
+
+Use snapshot diff when:
+
+- Repro: do a flow, *suspect it leaks* but don't know what (login → logout,
+  open screen → close it, push a list item → pop it).
+- Symptoms: monotonic memory growth on each repetition, OOM after N navigations,
+  bitmap counts climbing, app feels slower over time.
+- You want to compare "before flow" vs "after flow" to find what grew.
 
 ## Workflow
 
@@ -63,9 +75,12 @@ python3 $HS snapshot save $PKG before --prefix com.example
 # leaked instance-wise):
 python3 $HS snapshot diff $PKG before after --by-bytes
 
-# Hide noise — only show classes whose count changed by ≥3 (typical for a
-# 3-iteration repro):
-python3 $HS snapshot diff $PKG before after --min-delta 3
+# Default --min-delta is 1 — every changed class shows up. ONLY raise this
+# if you ran your flow many times AND the result is overwhelming. A single-
+# iteration leak appears at Δcount=1; --min-delta 5 will hide it.
+# Example: after a 10-iteration repro, --min-delta 5 cuts noise from
+# fragments and view-models that legitimately come and go.
+python3 $HS snapshot diff $PKG before after --min-delta 5
 
 # Focus on your code only:
 python3 $HS snapshot diff $PKG before after --filter '^com\.example\.'

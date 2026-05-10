@@ -19,9 +19,11 @@ that matches the user's symptom and follow its command sequence.
 
 | Symptom / question | Approach | First commands |
 |--------------------|----------|----------------|
-| "What grew during flow X?" / OOM after repeating an action | Snapshot diff | `snapshot save <pkg> before` → run flow → `snapshot save <pkg> after` → `snapshot diff <pkg> before after`. See `core/recipes/snapshot-diff.md`. |
-| "My Activity leaks after rotation" / `MainActivity` count > 1 | Find destroyed-but-retained Activities | `instances <pkg> <activity-fqcn>` → for each tag: `fields <tag>` and check `mDestroyed`. Survivors with `mDestroyed=true` are leaked. |
-| "Fragment held after `popBackStack`" | Same shape as Activity leak | `instances <pkg> <fragment-fqcn>` → `fields <tag>`; check `mFragmentManager`, `mHost`. |
+| "What grew during flow X?" / OOM after repeating an action / leak suspect *unknown* | Snapshot diff | `snapshot save <pkg> before` → run flow → `snapshot save <pkg> after` → `snapshot diff <pkg> before after --min-delta 1`. See `core/recipes/snapshot-diff.md`. **Only use this when you don't already know the suspect class.** |
+| "My Activity leaks after rotation" / `MainActivity` count > 1 | Find destroyed-but-retained Activities and trace retainers | `instances` → `fields` (check `mDestroyed`) → `retainers <leaked_tag>` → climb to a `STATIC_FIELD`. See `core/recipes/leak-activity.md`. |
+| "Fragment held after `popBackStack`" | Same shape as Activity leak | `instances <pkg> <fragment-fqcn>` → `fields <tag>` (check `mFragmentManager`/`mHost`) → `retainers <leaked_tag>`. |
+| "Who's holding this object?" | One-hop retainer walk | `retainers <pkg> <tag>` — emits `<kind> <referrer_tag> <referrer_class>` per inbound edge. Walks the reachable heap once; iterate to climb a leak chain. |
+| "What's stored on a Kotlin `object` / `companion`?" | Read static fields | `statics <pkg> <tag>` — works with either the singleton's instance tag or its Class tag. Kotlin `object Foo { val bar = … }` compiles `bar` as a static, so `fields` won't see it but `statics` will. |
 | "Bitmap memory keeps growing" / image-heavy screen | Audit all Bitmaps | `instances <pkg> android.graphics.Bitmap --limit 0` — total count + bytes from the END line. Sort by size; cross-reference with `Drawable`/cache classes. |
 | "Coroutine job leak" / suspected detached scopes | Inspect live `Job`/`JobImpl` | `instances <pkg> kotlinx.coroutines.JobImpl` (and `StandaloneCoroutine`); `fields <tag>` to see parent links and state. |
 | "What's the current value of `<StateFlow>`?" | Drill the flow | See `core/recipes/kotlin-stateflow.md`. |
@@ -70,6 +72,7 @@ python3 <skill>/heapstream.py build      # one-time NDK build
 4. **Count instances** — `python3 <skill>/heapstream.py instances <pkg> <fqcn> --limit 1` to confirm a class is alive and get the count.
 5. **Inspect** — `fields <tag>` / `string <tag>` / `methods <tag>` / `invoke <tag> <method>`.
 6. **For Kotlin patterns** — read the matching recipe before guessing field layouts:
+   - `core/recipes/leak-activity.md` — Activity leak hunt (instances → mDestroyed → retainers chain)
    - `core/recipes/snapshot-diff.md` — "what grew during this flow" workflow
    - `core/recipes/kotlin-stateflow.md` — `_state$volatile` drill chain
    - `core/recipes/kotlin-collections.md` — ArrayList iterator, LinkedHashMap head→after
@@ -91,6 +94,9 @@ python3 <skill>/heapstream.py fields <package> <tag>
 python3 <skill>/heapstream.py string <package> <tag>
 python3 <skill>/heapstream.py methods <package> <tag>
 python3 <skill>/heapstream.py invoke <package> <tag> <method_name>
+python3 <skill>/heapstream.py class-of <package> <tag>
+python3 <skill>/heapstream.py retainers <package> <tag> [--limit N]
+python3 <skill>/heapstream.py statics <package> <tag>     # static fields of the tag's class
 
 # Snapshot diffs — capture two points, see what grew between them.
 python3 <skill>/heapstream.py snapshot save <package> <name> [--prefix com.example]
@@ -134,6 +140,9 @@ try:
     fields = conn.fields(tag=42)               # List[FieldInfo]
     value = conn.string(tag=42)                # → str
     result = conn.invoke(tag=42, 'toString')   # no-arg methods only
+    fqcn = conn.class_of(tag=42)               # → 'com.example.Foo'
+    rows, total = conn.retainers(tag=42)       # → ([Retainer, …], total)
+    statics = conn.statics(tag=42)             # → List[FieldInfo] (statics of the class)
 
     # Snapshot diff — see core/recipes/snapshot-diff.md
     before = take_snapshot(conn, prefix='com.example')   # → {fqcn: (count, bytes)}
@@ -177,5 +186,7 @@ that pins their package pattern, then build helpers as patterns emerge.
 | `attach-agent failed` | Non-debuggable app on a non-rooted device | Use a debug build, or rooted device/emulator. |
 | `Heap agent did not respond to PING` | Agent crashed mid-load | `adb logcat -s heapstream` for the C agent's logs. |
 | Loop hangs on `invoke` | Method threw or returned a deadlocked future | Always wrap `invoke` calls scanning many objects in try/except. |
+| `ERR unknown command` for `RETAINERS`/`CLASS_OF` | Stale `libheapstream.so` from before these commands existed | Rebuild: `python3 <skill>/heapstream.py build`, force-restart the app, re-attach. |
+| App crashes during `classes` / `snapshot save` with `runtime.cc:709` and `JNIEnvExt::AddLocalReference` in the stack | Stale `.so` from before the JNI local-frame fix — ART's `GetLoadedClasses` overflows the local-ref table on big apps (10k+ classes) and aborts the process | Rebuild + `am force-stop <pkg>` and re-attach. As an immediate workaround, scope with `--prefix com.example` to skip full enumeration. |
 
 ## What to investigate: $ARGUMENTS

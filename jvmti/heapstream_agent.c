@@ -11,6 +11,9 @@
  *   STRING <tag>                -> OK <string_value>
  *   METHODS <tag>               -> method rows, END
  *   INVOKE <tag> <method_name>  -> OK <value>
+ *   CLASS_OF <tag>              -> OK <fqcn>
+ *   RETAINERS <tag> [limit]     -> retainer rows (one heap walk), END
+ *   STATICS <tag>               -> static-field rows of the tag's class, END
  *   QUIT                        -> BYE
  *
  * Multi-line responses are terminated by a line containing just "END".
@@ -221,15 +224,28 @@ static void cmd_list_classes(int fd, const char *args) {
         prefix_len = strlen(prefix);
     }
 
+    JNIEnv *jni = get_jni_env();
+
+    /* ART's GetLoadedClasses allocates a JNI local ref per class during
+     * iteration. Real apps load 10–30k classes; the default local-frame
+     * capacity (~512) overflows and ART calls Runtime::Abort, killing the
+     * entire app process. Reserve a large frame to prevent the abort.
+     * Refs in this frame are released by PopLocalFrame below. */
+    if ((*jni)->PushLocalFrame(jni, 65536) != 0) {
+        (*jni)->ExceptionClear(jni);
+        send_line(fd, "ERR PushLocalFrame failed");
+        return;
+    }
+
     jint class_count = 0;
     jclass *classes = NULL;
     jvmtiError err = (*g_jvmti)->GetLoadedClasses(g_jvmti, &class_count, &classes);
     if (err != JVMTI_ERROR_NONE) {
         send_fmt(fd, "ERR GetLoadedClasses: %d", err);
+        (*jni)->PopLocalFrame(jni, NULL);
         return;
     }
 
-    JNIEnv *jni = get_jni_env();
     int sent = 0;
 
     for (int i = 0; i < class_count; i++) {
@@ -258,6 +274,7 @@ static void cmd_list_classes(int fd, const char *args) {
     }
 
     (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)classes);
+    (*jni)->PopLocalFrame(jni, NULL);
     send_fmt(fd, "END %d", sent);
 }
 
@@ -333,23 +350,32 @@ static void cmd_instances(int fd, const char *args) {
     }
     jclass klass = (*jni)->FindClass(jni, internal);
     if (klass == NULL) {
-        /* FindClass can fail for non-system classes — fall back to loaded classes search */
+        /* FindClass can fail for non-system classes — fall back to loaded classes search.
+         * Same JNI-local-ref-overflow risk as cmd_list_classes; push a wide frame to
+         * absorb the per-class refs ART allocates during iteration, then promote the
+         * single match (if any) into the parent frame via PopLocalFrame's result arg. */
         (*jni)->ExceptionClear(jni);
 
-        jint class_count = 0;
-        jclass *classes = NULL;
-        (*g_jvmti)->GetLoadedClasses(g_jvmti, &class_count, &classes);
-        for (int i = 0; i < class_count; i++) {
-            char *sig = NULL;
-            (*g_jvmti)->GetClassSignature(g_jvmti, classes[i], &sig, NULL);
-            if (sig && strcmp(sig, jni_sig) == 0) {
-                klass = classes[i];
-                (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)sig);
-                break;
+        if ((*jni)->PushLocalFrame(jni, 65536) == 0) {
+            jint class_count = 0;
+            jclass *classes = NULL;
+            jclass match = NULL;
+            (*g_jvmti)->GetLoadedClasses(g_jvmti, &class_count, &classes);
+            for (int i = 0; i < class_count; i++) {
+                char *sig = NULL;
+                (*g_jvmti)->GetClassSignature(g_jvmti, classes[i], &sig, NULL);
+                if (sig && strcmp(sig, jni_sig) == 0) {
+                    match = classes[i];
+                    (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)sig);
+                    break;
+                }
+                if (sig) (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)sig);
             }
-            if (sig) (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)sig);
+            (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)classes);
+            klass = (jclass)(*jni)->PopLocalFrame(jni, match);
+        } else {
+            (*jni)->ExceptionClear(jni);
         }
-        (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)classes);
     }
 
     if (klass == NULL) {
@@ -917,6 +943,372 @@ static void cmd_invoke(int fd, const char *args) {
 }
 
 /* ------------------------------------------------------------------ */
+/*  STATICS <tag>                                                     */
+/*  Read static fields of the class of a tagged object. The tag may   */
+/*  refer to either:                                                  */
+/*    - an instance (we use its runtime class), or                    */
+/*    - a java.lang.Class object (we use it directly).                */
+/*  This lets callers introspect Kotlin `object` singletons without   */
+/*  needing to resolve the Class tag separately.                      */
+/*  Format mirrors FIELDS: <name>\t<type>\t<value>, terminated END N. */
+/* ------------------------------------------------------------------ */
+
+static void format_field_type(const char *sig, char *out, int out_len) {
+    if (sig[0] == 'L') {
+        int slen = strlen(sig);
+        if (slen > 2 && sig[slen - 1] == ';') {
+            strncpy(out, sig + 1, out_len - 1);
+            out[out_len - 1] = '\0';
+            int tlen = strlen(out);
+            if (tlen > 0 && out[tlen - 1] == ';') out[tlen - 1] = '\0';
+            for (char *p = out; *p; p++)
+                if (*p == '/') *p = '.';
+        } else {
+            strncpy(out, sig, out_len);
+            out[out_len - 1] = '\0';
+        }
+    } else if (sig[0] == '[') {
+        strncpy(out, sig, out_len);
+        out[out_len - 1] = '\0';
+    } else {
+        const char *prim = "?";
+        switch (sig[0]) {
+            case 'I': prim = "int"; break;
+            case 'J': prim = "long"; break;
+            case 'Z': prim = "boolean"; break;
+            case 'B': prim = "byte"; break;
+            case 'C': prim = "char"; break;
+            case 'S': prim = "short"; break;
+            case 'F': prim = "float"; break;
+            case 'D': prim = "double"; break;
+        }
+        strncpy(out, prim, out_len);
+        out[out_len - 1] = '\0';
+    }
+}
+
+static void cmd_statics(int fd, const char *args) {
+    if (!args || args[0] == '\0') {
+        send_line(fd, "ERR usage: STATICS <tag>");
+        return;
+    }
+
+    jlong target_tag = 0;
+    if (sscanf(args, "%" SCNd64, &target_tag) != 1 || target_tag == 0) {
+        send_line(fd, "ERR invalid tag");
+        return;
+    }
+
+    jint count = 0;
+    jobject *objects = NULL;
+    jlong *tags_out = NULL;
+    jvmtiError err = (*g_jvmti)->GetObjectsWithTags(
+        g_jvmti, 1, &target_tag, &count, &objects, &tags_out);
+    if (err != JVMTI_ERROR_NONE || count == 0) {
+        send_fmt(fd, "ERR object not found for tag %" PRId64, (int64_t)target_tag);
+        if (objects)  (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)objects);
+        if (tags_out) (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)tags_out);
+        return;
+    }
+
+    jobject obj = objects[0];
+    JNIEnv *jni = get_jni_env();
+
+    /* Resolve the target class: if `obj` IS a Class, use it directly;
+     * otherwise use its runtime class. */
+    jclass class_class = (*jni)->FindClass(jni, "java/lang/Class");
+    jclass klass;
+    int klass_is_obj = 0;
+    if ((*jni)->IsInstanceOf(jni, obj, class_class)) {
+        klass = (jclass)obj;
+        klass_is_obj = 1;
+    } else {
+        klass = (*jni)->GetObjectClass(jni, obj);
+    }
+    (*jni)->DeleteLocalRef(jni, class_class);
+
+    jint n_fields = 0;
+    jfieldID *fields = NULL;
+    err = (*g_jvmti)->GetClassFields(g_jvmti, klass, &n_fields, &fields);
+    if (err != JVMTI_ERROR_NONE) {
+        send_fmt(fd, "ERR GetClassFields: %d", err);
+        if (!klass_is_obj) (*jni)->DeleteLocalRef(jni, klass);
+        (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)objects);
+        (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)tags_out);
+        return;
+    }
+
+    int field_count = 0;
+    for (int i = 0; i < n_fields; i++) {
+        jint modifiers = 0;
+        (*g_jvmti)->GetFieldModifiers(g_jvmti, klass, fields[i], &modifiers);
+        if (!(modifiers & 0x0008)) continue;  /* keep only ACC_STATIC */
+
+        char *name = NULL;
+        char *sig = NULL;
+        (*g_jvmti)->GetFieldName(g_jvmti, klass, fields[i], &name, &sig, NULL);
+        if (!name || !sig) {
+            if (name) (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)name);
+            if (sig)  (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)sig);
+            continue;
+        }
+
+        char val_buf[MAX_RESP_LINE];
+        val_buf[0] = '\0';
+
+        if (sig[0] == 'L' || sig[0] == '[') {
+            jobject ref = (*jni)->GetStaticObjectField(jni, klass, fields[i]);
+            if (ref == NULL) {
+                snprintf(val_buf, sizeof(val_buf), "null");
+            } else {
+                jlong ref_tag = ensure_tag(ref);
+                jclass ref_class = (*jni)->GetObjectClass(jni, ref);
+                char *ref_sig = NULL;
+                (*g_jvmti)->GetClassSignature(g_jvmti, ref_class, &ref_sig, NULL);
+
+                if (ref_sig && strcmp(ref_sig, "Ljava/lang/String;") == 0) {
+                    const char *utf = (*jni)->GetStringUTFChars(jni, (jstring)ref, NULL);
+                    if (utf) {
+                        int slen = strlen(utf);
+                        if (slen > MAX_STRING_LEN) {
+                            snprintf(val_buf, sizeof(val_buf),
+                                     "tag=%" PRId64 " \"%.500s...\"",
+                                     (int64_t)ref_tag, utf);
+                        } else {
+                            snprintf(val_buf, sizeof(val_buf),
+                                     "tag=%" PRId64 " \"%s\"",
+                                     (int64_t)ref_tag, utf);
+                        }
+                        (*jni)->ReleaseStringUTFChars(jni, (jstring)ref, utf);
+                    } else {
+                        snprintf(val_buf, sizeof(val_buf),
+                                 "tag=%" PRId64, (int64_t)ref_tag);
+                    }
+                } else {
+                    snprintf(val_buf, sizeof(val_buf),
+                             "tag=%" PRId64, (int64_t)ref_tag);
+                }
+                if (ref_sig) (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)ref_sig);
+                (*jni)->DeleteLocalRef(jni, ref_class);
+                (*jni)->DeleteLocalRef(jni, ref);
+            }
+        } else if (sig[0] == 'I') {
+            jint v = (*jni)->GetStaticIntField(jni, klass, fields[i]);
+            snprintf(val_buf, sizeof(val_buf), "%d", v);
+        } else if (sig[0] == 'J') {
+            jlong v = (*jni)->GetStaticLongField(jni, klass, fields[i]);
+            snprintf(val_buf, sizeof(val_buf), "%" PRId64, (int64_t)v);
+        } else if (sig[0] == 'Z') {
+            jboolean v = (*jni)->GetStaticBooleanField(jni, klass, fields[i]);
+            snprintf(val_buf, sizeof(val_buf), "%s", v ? "true" : "false");
+        } else if (sig[0] == 'B') {
+            jbyte v = (*jni)->GetStaticByteField(jni, klass, fields[i]);
+            snprintf(val_buf, sizeof(val_buf), "%d", v);
+        } else if (sig[0] == 'C') {
+            jchar v = (*jni)->GetStaticCharField(jni, klass, fields[i]);
+            snprintf(val_buf, sizeof(val_buf), "'%c'", (char)v);
+        } else if (sig[0] == 'S') {
+            jshort v = (*jni)->GetStaticShortField(jni, klass, fields[i]);
+            snprintf(val_buf, sizeof(val_buf), "%d", v);
+        } else if (sig[0] == 'F') {
+            jfloat v = (*jni)->GetStaticFloatField(jni, klass, fields[i]);
+            snprintf(val_buf, sizeof(val_buf), "%g", v);
+        } else if (sig[0] == 'D') {
+            jdouble v = (*jni)->GetStaticDoubleField(jni, klass, fields[i]);
+            snprintf(val_buf, sizeof(val_buf), "%g", v);
+        }
+
+        char type_readable[256];
+        format_field_type(sig, type_readable, sizeof(type_readable));
+
+        send_fmt(fd, "%s\t%s\t%s", name, type_readable, val_buf);
+        field_count++;
+
+        (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)name);
+        (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)sig);
+    }
+
+    if (fields) (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)fields);
+    if (!klass_is_obj) (*jni)->DeleteLocalRef(jni, klass);
+    (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)objects);
+    (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)tags_out);
+
+    send_fmt(fd, "END %d", field_count);
+}
+
+/* ------------------------------------------------------------------ */
+/*  CLASS_OF <tag>                                                    */
+/*  Returns: OK <fqcn>  or  ERR ...                                   */
+/* ------------------------------------------------------------------ */
+
+static void cmd_class_of(int fd, const char *args) {
+    if (!args || args[0] == '\0') {
+        send_line(fd, "ERR usage: CLASS_OF <tag>");
+        return;
+    }
+
+    jlong target_tag = 0;
+    if (sscanf(args, "%" SCNd64, &target_tag) != 1 || target_tag == 0) {
+        send_line(fd, "ERR invalid tag");
+        return;
+    }
+
+    jint count = 0;
+    jobject *objects = NULL;
+    jlong *tags_out = NULL;
+    jvmtiError err = (*g_jvmti)->GetObjectsWithTags(
+        g_jvmti, 1, &target_tag, &count, &objects, &tags_out);
+    if (err != JVMTI_ERROR_NONE || count == 0) {
+        send_fmt(fd, "ERR object not found for tag %" PRId64, (int64_t)target_tag);
+        if (objects)  (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)objects);
+        if (tags_out) (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)tags_out);
+        return;
+    }
+
+    JNIEnv *jni = get_jni_env();
+    jclass klass = (*jni)->GetObjectClass(jni, objects[0]);
+    char *sig = NULL;
+    (*g_jvmti)->GetClassSignature(g_jvmti, klass, &sig, NULL);
+
+    if (sig) {
+        char readable[1024];
+        sig_to_readable(sig, readable, sizeof(readable));
+        send_fmt(fd, "OK %s", readable);
+        (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)sig);
+    } else {
+        send_line(fd, "ERR failed to get class signature");
+    }
+
+    (*jni)->DeleteLocalRef(jni, klass);
+    (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)objects);
+    (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)tags_out);
+}
+
+/* ------------------------------------------------------------------ */
+/*  RETAINERS <tag> [limit]                                           */
+/*  Walks the reachable heap once via FollowReferences and emits one  */
+/*  line per inbound edge to the target object:                       */
+/*      <kind>\t<referrer_tag>\t<referrer_class_tag>                  */
+/*  referrer_tag=0 means the edge is a GC root (no parent object).    */
+/*  Untagged referrer objects are tagged on the fly so the client can */
+/*  follow up with FIELDS / CLASS_OF.                                 */
+/* ------------------------------------------------------------------ */
+
+static const char *ref_kind_str(jvmtiHeapReferenceKind k) {
+    switch (k) {
+        case JVMTI_HEAP_REFERENCE_FIELD:             return "FIELD";
+        case JVMTI_HEAP_REFERENCE_STATIC_FIELD:      return "STATIC_FIELD";
+        case JVMTI_HEAP_REFERENCE_ARRAY_ELEMENT:     return "ARRAY_ELEMENT";
+        case JVMTI_HEAP_REFERENCE_CLASS:             return "CLASS";
+        case JVMTI_HEAP_REFERENCE_CLASS_LOADER:      return "CLASS_LOADER";
+        case JVMTI_HEAP_REFERENCE_INTERFACE:         return "INTERFACE";
+        case JVMTI_HEAP_REFERENCE_SUPERCLASS:        return "SUPERCLASS";
+        case JVMTI_HEAP_REFERENCE_CONSTANT_POOL:     return "CONSTANT_POOL";
+        case JVMTI_HEAP_REFERENCE_SIGNERS:           return "SIGNERS";
+        case JVMTI_HEAP_REFERENCE_PROTECTION_DOMAIN: return "PROTECTION_DOMAIN";
+        case JVMTI_HEAP_REFERENCE_JNI_GLOBAL:        return "ROOT_JNI_GLOBAL";
+        case JVMTI_HEAP_REFERENCE_SYSTEM_CLASS:      return "ROOT_SYSTEM_CLASS";
+        case JVMTI_HEAP_REFERENCE_MONITOR:           return "ROOT_MONITOR";
+        case JVMTI_HEAP_REFERENCE_STACK_LOCAL:       return "ROOT_STACK_LOCAL";
+        case JVMTI_HEAP_REFERENCE_JNI_LOCAL:         return "ROOT_JNI_LOCAL";
+        case JVMTI_HEAP_REFERENCE_THREAD:            return "ROOT_THREAD";
+        case JVMTI_HEAP_REFERENCE_OTHER:             return "ROOT_OTHER";
+        default:                                     return "UNKNOWN";
+    }
+}
+
+typedef struct {
+    int   fd;
+    jlong target_tag;
+    int   count;       /* sent to client */
+    int   total;       /* total found (incl. past limit) */
+    int   limit;
+} retainers_ctx;
+
+static jint JNICALL retainers_ref_cb(
+    jvmtiHeapReferenceKind ref_kind,
+    const jvmtiHeapReferenceInfo *info,
+    jlong class_tag, jlong referrer_class_tag,
+    jlong size,
+    jlong *tag_ptr, jlong *referrer_tag_ptr,
+    jint length, void *user_data) {
+
+    (void)info; (void)class_tag; (void)size; (void)length;
+    retainers_ctx *ctx = (retainers_ctx *)user_data;
+
+    /* Only edges that point at our target. */
+    if (tag_ptr == NULL || *tag_ptr != ctx->target_tag) {
+        return JVMTI_VISIT_OBJECTS;
+    }
+
+    ctx->total++;
+    if (ctx->count >= ctx->limit) return JVMTI_VISIT_OBJECTS;
+
+    /* Tag the referrer on the fly so the client can drill into it. */
+    jlong rtag = 0;
+    if (referrer_tag_ptr != NULL) {
+        if (*referrer_tag_ptr == 0) {
+            *referrer_tag_ptr = g_next_tag++;
+        }
+        rtag = *referrer_tag_ptr;
+    }
+
+    send_fmt(ctx->fd, "%s\t%" PRId64 "\t%" PRId64,
+             ref_kind_str(ref_kind),
+             (int64_t)rtag, (int64_t)referrer_class_tag);
+    ctx->count++;
+    return JVMTI_VISIT_OBJECTS;
+}
+
+static void cmd_retainers(int fd, const char *args) {
+    if (!args || args[0] == '\0') {
+        send_line(fd, "ERR usage: RETAINERS <tag> [limit]");
+        return;
+    }
+
+    jlong target_tag = 0;
+    int limit = 100;
+    if (sscanf(args, "%" SCNd64 " %d", &target_tag, &limit) < 1
+        || target_tag == 0) {
+        send_line(fd, "ERR usage: RETAINERS <tag> [limit]");
+        return;
+    }
+
+    /* Verify the target is actually on the heap. */
+    jint count = 0;
+    jobject *objects = NULL;
+    jlong *tags_out = NULL;
+    jvmtiError err = (*g_jvmti)->GetObjectsWithTags(
+        g_jvmti, 1, &target_tag, &count, &objects, &tags_out);
+    if (err != JVMTI_ERROR_NONE || count == 0) {
+        send_fmt(fd, "ERR object not found for tag %" PRId64, (int64_t)target_tag);
+        if (objects)  (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)objects);
+        if (tags_out) (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)tags_out);
+        return;
+    }
+    (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)objects);
+    (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)tags_out);
+
+    jvmtiHeapCallbacks callbacks;
+    memset(&callbacks, 0, sizeof(callbacks));
+    callbacks.heap_reference_callback = retainers_ref_cb;
+
+    retainers_ctx ctx = { .fd = fd, .target_tag = target_tag,
+                          .count = 0, .total = 0, .limit = limit };
+
+    /* heap_filter=0 (include all), class=NULL (all classes),
+       initial_object=NULL (start from GC roots). */
+    err = (*g_jvmti)->FollowReferences(
+        g_jvmti, 0, NULL, NULL, &callbacks, &ctx);
+    if (err != JVMTI_ERROR_NONE) {
+        send_fmt(fd, "ERR FollowReferences: %d", err);
+        return;
+    }
+
+    send_fmt(fd, "END %d total=%d", ctx.count, ctx.total);
+}
+
+/* ------------------------------------------------------------------ */
 /*  Command dispatch                                                  */
 /* ------------------------------------------------------------------ */
 
@@ -944,6 +1336,12 @@ static void handle_command(int client_fd, const char *cmd) {
         cmd_methods(client_fd, args);
     } else if (cmd_len == 6 && strncmp(cmd, "INVOKE", 6) == 0) {
         cmd_invoke(client_fd, args);
+    } else if (cmd_len == 8 && strncmp(cmd, "CLASS_OF", 8) == 0) {
+        cmd_class_of(client_fd, args);
+    } else if (cmd_len == 9 && strncmp(cmd, "RETAINERS", 9) == 0) {
+        cmd_retainers(client_fd, args);
+    } else if (cmd_len == 7 && strncmp(cmd, "STATICS", 7) == 0) {
+        cmd_statics(client_fd, args);
     } else {
         send_line(client_fd, "ERR unknown command");
     }

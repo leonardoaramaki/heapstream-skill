@@ -169,6 +169,18 @@ class MethodInfo:
     declaring_class: str
 
 
+@dataclass
+class Retainer:
+    """One incoming reference into a target object."""
+    kind: str               # FIELD, STATIC_FIELD, ARRAY_ELEMENT, ROOT_*, etc.
+    referrer_tag: int       # 0 if this is a GC-root edge (no parent object)
+    referrer_class_tag: int # class tag of the referrer (0 if not yet tagged)
+
+    @property
+    def is_root(self) -> bool:
+        return self.kind.startswith("ROOT_")
+
+
 # ──────────────────────────────────────────────────────────────
 # Agent lifecycle & query API
 # ──────────────────────────────────────────────────────────────
@@ -401,6 +413,65 @@ class AgentConnection:
         if resp.startswith("OK "):
             return resp[3:]
         raise RuntimeError(resp)
+
+    def class_of(self, tag: int) -> str:
+        """Return the FQCN of a tagged object."""
+        resp = self.send_command(f"CLASS_OF {tag}")
+        if resp.startswith("OK "):
+            return resp[3:]
+        raise RuntimeError(resp)
+
+    def statics(self, tag: int) -> List[FieldInfo]:
+        """Return static fields of a tagged object's class.
+
+        `tag` may refer to either an instance (statics of its runtime class)
+        or a Class object (statics of that class itself). Useful for Kotlin
+        `object` singletons whose interesting state lives on the class as
+        statics, not on the singleton instance.
+        """
+        lines, end = self.send_command_multiline(f"STATICS {tag}")
+        if end.startswith("ERR"):
+            raise RuntimeError(end)
+        results: List[FieldInfo] = []
+        for line in lines:
+            parts = line.split("\t", 2)
+            if len(parts) < 3:
+                continue
+            name, typ, val = parts
+            ref_tag = None
+            m = re.match(r"tag=(\d+)", val)
+            if m:
+                ref_tag = int(m.group(1))
+            results.append(FieldInfo(name=name, type=typ, value=val, ref_tag=ref_tag))
+        return results
+
+    def retainers(self, tag: int, limit: int = 100) -> Tuple[List[Retainer], int]:
+        """Find immediate (one-hop) retainers of a tagged object.
+
+        Walks the reachable heap once via JVMTI FollowReferences. Untagged
+        referrers are tagged in the process so the caller can drill into them
+        with fields()/class_of() afterwards.
+
+        Returns (rows, total_found). `total_found` may exceed len(rows) if
+        the limit was hit.
+        """
+        lines, end = self.send_command_multiline(f"RETAINERS {tag} {limit}")
+        if end.startswith("ERR"):
+            raise RuntimeError(end)
+        rows: List[Retainer] = []
+        for line in lines:
+            parts = line.split("\t")
+            if len(parts) >= 3:
+                rows.append(Retainer(
+                    kind=parts[0],
+                    referrer_tag=int(parts[1]),
+                    referrer_class_tag=int(parts[2]),
+                ))
+        total = len(rows)
+        m = re.search(r"total=(\d+)", end)
+        if m:
+            total = int(m.group(1))
+        return rows, total
 
     # -- cleanup --
 
@@ -759,6 +830,63 @@ def cmd_invoke(args: argparse.Namespace) -> None:
         conn.cleanup_forward()
 
 
+def cmd_class_of(args: argparse.Namespace) -> None:
+    conn = _connect_or_die(args)
+    try:
+        print(conn.class_of(args.tag))
+    finally:
+        conn.close()
+        conn.cleanup_forward()
+
+
+def cmd_statics(args: argparse.Namespace) -> None:
+    conn = _connect_or_die(args)
+    try:
+        fields = conn.statics(args.tag)
+        print_field_table(fields)
+        print(f"\n{C.DIM}{len(fields)} static field"
+              f"{'s' if len(fields) != 1 else ''}{C.RESET}")
+    finally:
+        conn.close()
+        conn.cleanup_forward()
+
+
+def cmd_retainers(args: argparse.Namespace) -> None:
+    conn = _connect_or_die(args)
+    try:
+        rows, total = conn.retainers(args.tag, args.limit)
+        if not rows:
+            print(f"{C.YELLOW}No retainers found for tag {args.tag} "
+                  f"(object may be unreachable / GC'd){C.RESET}")
+            return
+
+        # Resolve referrer class names — one extra round-trip per row, but
+        # makes the output readable without a follow-up.
+        kind_w = max(len(r.kind) for r in rows)
+        for r in rows:
+            if r.is_root:
+                tag_disp = f"{C.DIM}—{C.RESET}"
+                cls = f"{C.DIM}(GC root){C.RESET}"
+            else:
+                tag_disp = f"tag={r.referrer_tag}"
+                try:
+                    cls = conn.class_of(r.referrer_tag)
+                except RuntimeError:
+                    cls = f"{C.DIM}(unknown){C.RESET}"
+            kind_color = C.CYAN if r.is_root else C.BLUE
+            print(f"  {kind_color}{r.kind:<{kind_w}}{C.RESET}  "
+                  f"{tag_disp:<14}  {cls}")
+
+        shown = len(rows)
+        summary = f"{shown} retainer{'s' if shown != 1 else ''}"
+        if shown < total:
+            summary += f" of {total} (use --limit to see more)"
+        print(f"\n{C.DIM}{summary}{C.RESET}")
+    finally:
+        conn.close()
+        conn.cleanup_forward()
+
+
 # ──────────────────────────────────────────────────────────────
 # Snapshot CLI
 # ──────────────────────────────────────────────────────────────
@@ -979,6 +1107,41 @@ def main():
     p_invoke.add_argument("tag", type=int, help="Object tag")
     p_invoke.add_argument("method", help="Method name (no-arg only)")
 
+    # class-of
+    p_class_of = sub.add_parser("class-of", help="Print the FQCN of a tagged object")
+    _add_common_args(p_class_of)
+    p_class_of.add_argument("tag", type=int, help="Object tag")
+
+    # statics
+    p_statics = sub.add_parser(
+        "statics",
+        help="Read static fields of a tagged object's class",
+        description=(
+            "Read static fields of the class. The tag may refer to either an "
+            "instance (statics of its runtime class) or a Class object. Use "
+            "for Kotlin `object` singletons whose state lives on the class."
+        ),
+    )
+    _add_common_args(p_statics)
+    p_statics.add_argument("tag", type=int, help="Object tag (instance or Class)")
+
+    # retainers
+    p_retainers = sub.add_parser(
+        "retainers",
+        help="Find immediate (one-hop) retainers of a tagged object",
+        description=(
+            "Walks the reachable heap once and reports every inbound edge to "
+            "the target. Output: <kind> <referrer_tag> <referrer_class>. "
+            "Use iteratively to climb a leak chain to its GC root."
+        ),
+    )
+    _add_common_args(p_retainers)
+    p_retainers.add_argument("tag", type=int, help="Target object tag")
+    p_retainers.add_argument(
+        "--limit", type=int, default=100,
+        help="Max retainers to return (default: 100)",
+    )
+
     # snapshot
     p_snap = sub.add_parser(
         "snapshot",
@@ -1069,6 +1232,9 @@ def main():
         "string":    cmd_string,
         "methods":   cmd_methods,
         "invoke":    cmd_invoke,
+        "class-of":  cmd_class_of,
+        "retainers": cmd_retainers,
+        "statics":   cmd_statics,
     }[args.command](args)
 
 
