@@ -25,8 +25,9 @@ import os
 import re
 import subprocess
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator, Optional, Tuple
+from typing import Iterator, List, Optional, Tuple
 
 # heapstream.py sits at the parent dir of this file (scripts/heapstream/heapstream.py).
 # Adding it to sys.path lets `from heapstream import AgentConnection` resolve regardless
@@ -265,3 +266,277 @@ def read_json_element(conn: AgentConnection, tag: int) -> str:
         return result.strip()[:200]
     except Exception:
         return '(unreadable)'
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Dagger / Hilt component-graph helpers
+#
+# These functions decode the runtime shape of a Hilt-generated component tree
+# on the heap. They make no assumptions about the user's app — components are
+# discovered by class-name pattern (`*_HiltComponents_*$*Impl`).
+#
+# Conventions Hilt's annotation processor emits (verified across multiple
+# Hilt versions ≥ 2.40):
+#
+#   Component impls:    <App>_HiltComponents$<Scope>C                  (interface)
+#                       Dagger<App>_HiltComponents_SingletonC          (root)
+#                       Dagger<App>_HiltComponents_SingletonC$<Scope>CImpl  (impls)
+#   Provider wrappers:  dagger.internal.DoubleCheck    (= @Singleton)
+#                       dagger.internal.SingleCheck    (= @Reusable / lazy)
+#                       dagger.internal.DelegateFactory (= cycle resolution)
+#                       dagger.internal.MapFactory / SetFactory         (= multibindings)
+#   Dispatch:           one nested `SwitchingProvider` class per component,
+#                       carrying `{id: int, <component_ref>}`. The `id` selects
+#                       a case in the generated `get()` switch — mapping it back
+#                       to a @Provides method requires source inspection.
+#   Sentinel:           DoubleCheck/SingleCheck initialise `instance` to a
+#                       shared `java.lang.Object` UNINITIALIZED marker. A
+#                       non-null `instance` whose class is literally
+#                       `java.lang.Object` is unresolved, not resolved.
+# ──────────────────────────────────────────────────────────────────────────────
+
+# Hilt's well-known scope names, in dependency order (parent → child).
+HILT_SCOPES = (
+    'SingletonC',
+    'ActivityRetainedC',
+    'ActivityC',
+    'ViewModelC',
+    'FragmentC',
+    'ViewC',
+    'ViewWithFragmentC',
+    'ServiceC',
+)
+
+# Dagger Provider wrappers we know how to decode.
+_DAGGER_WRAPPER_PREFIX = 'dagger.internal.'
+_DAGGER_RESOLVABLE_WRAPPERS = {
+    'dagger.internal.DoubleCheck',  # @Singleton-style memoised
+    'dagger.internal.SingleCheck',  # @Reusable-style memoised
+}
+
+
+@dataclass
+class HiltComponent:
+    """A live Hilt component-impl instance."""
+    scope: str          # 'SingletonC', 'ActivityRetainedC', etc.
+    fqcn: str           # full impl class name (…_HiltComponents_SingletonC$ScopeCImpl)
+    tag: int            # heap tag of this instance
+    size: int = 0
+
+
+@dataclass
+class ProviderInfo:
+    """Decoded state of a single `Provider<T>` field on a Hilt component."""
+    field_name: str                       # field on the *CImpl (e.g. 'fooProvider')
+    provider_tag: int                     # tag of the wrapper / raw provider
+    wrapper_class: str                    # FQCN of the outer provider object
+    state: str                            # 'resolved' | 'unresolved' | 'raw'
+    instance_tag: Optional[int] = None    # cached instance, when state == 'resolved'
+    instance_class: Optional[str] = None  # FQCN of the cached instance
+    switch_id: Optional[int] = None       # SwitchingProvider.id, when state == 'unresolved'
+    raw_provider_class: Optional[str] = None  # for state == 'raw' (no DoubleCheck/SingleCheck wrapping)
+
+
+def find_hilt_components(
+    conn: AgentConnection,
+    prefix: Optional[str] = None,
+) -> dict[str, list[str]]:
+    """
+    Discover the FQCNs of all Hilt component-impl classes loaded in the target VM.
+
+    Returns a dict keyed by scope name (e.g. 'SingletonC') mapping to a list of
+    impl FQCNs. Multiple FQCNs per scope are rare but possible if the app has
+    more than one Hilt application root.
+
+    [prefix] is forwarded to `list_classes` to keep the scan bounded — pass the
+    app's package prefix (e.g. `com.example`) to skip the framework's class table.
+    Match is structural: any class ending in `$<Scope>Impl` whose name also
+    contains `_HiltComponents_` is considered a component impl.
+    """
+    out: dict[str, list[str]] = {scope: [] for scope in HILT_SCOPES}
+    for fqcn in conn.list_classes(prefix=prefix):
+        if '_HiltComponents_' not in fqcn:
+            continue
+        # Inner class name: …$<Scope>Impl  — strip everything before the final $.
+        tail = fqcn.rsplit('$', 1)[-1]
+        if not tail.endswith('Impl'):
+            continue
+        scope = tail[:-len('Impl')]  # 'SingletonCImpl' → 'SingletonC'
+        if scope in out:
+            out[scope].append(fqcn)
+    return out
+
+
+def read_provider(conn: AgentConnection, field_name: str, ptag: int) -> ProviderInfo:
+    """
+    Decode a single `Provider<T>` field whose value lives at heap tag [ptag].
+
+    Three terminal states:
+      * 'resolved'   — wrapper is DoubleCheck/SingleCheck and `instance` is a
+                       concrete object (not the UNINITIALIZED sentinel).
+      * 'unresolved' — wrapper is DoubleCheck/SingleCheck still holding a
+                       SwitchingProvider as its `provider`; `instance` is either
+                       null or the sentinel.
+      * 'raw'        — wrapper is something other than DoubleCheck/SingleCheck
+                       (SwitchingProvider directly, DelegateFactory, MapFactory,
+                       SetFactory, InstanceFactory, …). The binding either isn't
+                       cached or uses a multi-binding factory.
+
+    The function tolerates partial reads: if anything fails it returns a
+    'raw'-state ProviderInfo with whatever class name was readable.
+    """
+    try:
+        wrapper_class = conn.class_of(ptag)
+    except Exception:
+        return ProviderInfo(field_name=field_name, provider_tag=ptag,
+                            wrapper_class='<unreadable>', state='raw')
+
+    if wrapper_class in _DAGGER_RESOLVABLE_WRAPPERS:
+        fields = {f.name: f for f in conn.fields(ptag)}
+        inst_f = fields.get('instance')
+        prov_f = fields.get('provider')
+
+        if inst_f and inst_f.ref_tag:
+            try:
+                inst_class = conn.class_of(inst_f.ref_tag)
+                # UNINITIALIZED sentinel masquerades as a non-null Object —
+                # treat as "not yet resolved" rather than "resolved to Object".
+                if inst_class != 'java.lang.Object':
+                    return ProviderInfo(
+                        field_name=field_name, provider_tag=ptag,
+                        wrapper_class=wrapper_class, state='resolved',
+                        instance_tag=inst_f.ref_tag, instance_class=inst_class,
+                    )
+            except Exception:
+                pass
+
+        if prov_f and prov_f.ref_tag:
+            try:
+                prov_class = conn.class_of(prov_f.ref_tag)
+                switch_id: Optional[int] = None
+                if prov_class.endswith('$SwitchingProvider'):
+                    pf = {f.name: f for f in conn.fields(prov_f.ref_tag)}
+                    id_field = pf.get('id')
+                    if id_field is not None and id_field.value is not None:
+                        try:
+                            switch_id = int(id_field.value)
+                        except (TypeError, ValueError):
+                            switch_id = None
+                return ProviderInfo(
+                    field_name=field_name, provider_tag=ptag,
+                    wrapper_class=wrapper_class, state='unresolved',
+                    raw_provider_class=prov_class, switch_id=switch_id,
+                )
+            except Exception:
+                pass
+
+        # Wrapper exists but neither slot is readable.
+        return ProviderInfo(field_name=field_name, provider_tag=ptag,
+                            wrapper_class=wrapper_class, state='unresolved')
+
+    # Raw / non-caching provider: SwitchingProvider, DelegateFactory, MapFactory, ...
+    switch_id = None
+    if wrapper_class.endswith('$SwitchingProvider'):
+        try:
+            pf = {f.name: f for f in conn.fields(ptag)}
+            id_field = pf.get('id')
+            if id_field is not None and id_field.value is not None:
+                switch_id = int(id_field.value)
+        except (Exception, TypeError, ValueError):
+            switch_id = None
+    return ProviderInfo(field_name=field_name, provider_tag=ptag,
+                        wrapper_class=wrapper_class, state='raw',
+                        raw_provider_class=wrapper_class, switch_id=switch_id)
+
+
+def walk_hilt_component(
+    conn: AgentConnection,
+    component_tag: int,
+) -> Tuple[List[Tuple[str, str, int]], List[ProviderInfo]]:
+    """
+    Walk one component-impl instance and return `(modules, bindings)`.
+
+    `modules` is a list of `(field_name, module_fqcn, module_tag)` for every
+    module instance held by the component. A field is treated as a module when
+    its declared type is non-`Provider` and contains the substring 'Module'.
+
+    `bindings` is a list of ProviderInfo, one per `dagger.internal.Provider`
+    field on the component.
+
+    ART shadow fields and the component's self-reference are skipped.
+    """
+    modules: List[Tuple[str, str, int]] = []
+    bindings: List[ProviderInfo] = []
+
+    for f in conn.fields(component_tag):
+        if f.name.startswith('shadow$_'):
+            continue
+        # The component holds a self-pointer (e.g. `singletonCImpl`) — skip.
+        if f.ref_tag == component_tag:
+            continue
+
+        if f.type == 'dagger.internal.Provider':
+            if f.ref_tag:
+                bindings.append(read_provider(conn, f.name, f.ref_tag))
+            continue
+
+        if 'Module' in f.type and f.ref_tag:
+            modules.append((f.name, f.type, f.ref_tag))
+
+    return modules, bindings
+
+
+def find_scope_owner(
+    conn: AgentConnection,
+    component_tag: int,
+    *,
+    max_hops: int = 4,
+    retainer_limit: int = 32,
+) -> Optional[Tuple[int, str]]:
+    """
+    Climb the retainer graph from a Hilt component-impl to its real-world owner.
+
+    Activity/Fragment scopes are held one hop away by an `ActivityComponentManager`
+    / `FragmentComponentManager` which the Activity/Fragment itself stores. So
+    the climb is typically: ScopeCImpl → ComponentManager → Activity/Fragment.
+
+    Returns `(tag, fqcn)` of the first retainer whose class is neither another
+    Hilt component-impl nor a dagger.internal.* / dagger.hilt.* infrastructure
+    class. Returns `None` if no such owner is reachable within [max_hops].
+    """
+    frontier = [component_tag]
+    seen: set[int] = {component_tag}
+    for _ in range(max_hops):
+        next_frontier: list[int] = []
+        for tag in frontier:
+            try:
+                rows, _ = conn.retainers(tag, retainer_limit)
+            except Exception:
+                continue
+            for r in rows:
+                if r.is_root or not r.referrer_tag or r.referrer_tag in seen:
+                    continue
+                seen.add(r.referrer_tag)
+                try:
+                    cls = conn.class_of(r.referrer_tag)
+                except Exception:
+                    continue
+                # Skip transit nodes — generated impls, dagger/hilt infrastructure,
+                # and the stdlib collection internals Hilt uses to index live
+                # components (e.g. LinkedHashMap$Entry inside an
+                # ActivityRetainedComponentManager map of components).
+                if '_HiltComponents_' in cls:
+                    next_frontier.append(r.referrer_tag); continue
+                if cls.startswith('dagger.internal.') or cls.startswith('dagger.hilt.'):
+                    next_frontier.append(r.referrer_tag); continue
+                if cls.startswith('java.util.') or cls.startswith('java.lang.ref.'):
+                    next_frontier.append(r.referrer_tag); continue
+                if cls.startswith('androidx.lifecycle.ViewModel'):
+                    # ActivityRetainedComponentViewModel and friends — keep climbing.
+                    next_frontier.append(r.referrer_tag); continue
+                # First "real" class wins.
+                return (r.referrer_tag, cls)
+        frontier = next_frontier
+        if not frontier:
+            break
+    return None

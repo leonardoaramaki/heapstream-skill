@@ -1,6 +1,6 @@
 ---
 name: heapstream
-description: Debug live Android memory state of a running app — find Activity/Fragment leaks, audit Bitmap usage, inspect coroutine jobs and Compose state, and answer "what grew during this flow" questions via heap snapshot diffs. Driven by a JVMTI agent. Use when the user reports memory growth, suspected leaks, retained UI components, OOMs, slowdowns over time, or wants to inspect/compare live object state on a connected device or emulator. Triggers on phrases like "find my Activity leak", "why is X still alive", "what's holding this Fragment", "memory keeps growing", "audit bitmap memory", "what grew during", "heap snapshot", "live coroutine jobs", "check the heap", "find instances of", "inspect object".
+description: Debug live Android memory state of a running app — find Activity/Fragment leaks, audit Bitmap usage, inspect coroutine jobs and Compose state, reconstruct the live Dagger/Hilt component+module+binding tree, and answer "what grew during this flow" questions via heap snapshot diffs. Driven by a JVMTI agent. Use when the user reports memory growth, suspected leaks, retained UI components, OOMs, slowdowns over time, wants to inspect/compare live object state, or wants to see what's wired in their DI graph on a connected device or emulator. Triggers on phrases like "find my Activity leak", "why is X still alive", "what's holding this Fragment", "memory keeps growing", "audit bitmap memory", "what grew during", "heap snapshot", "live coroutine jobs", "check the heap", "find instances of", "inspect object", "dagger tree", "hilt tree", "hilt graph", "component tree", "what's wired in dagger", "which @Provides are live", "which Activity owns this scope".
 argument-hint: <heap question, e.g. "what grew between login and logout?">
 ---
 
@@ -29,6 +29,7 @@ that matches the user's symptom and follow its command sequence.
 | "What's the current value of `<StateFlow>`?" | Drill the flow | See `core/recipes/kotlin-stateflow.md`. |
 | "What's in this list/map right now?" | Walk the collection | See `core/recipes/kotlin-collections.md`. |
 | "Compose state inspection" / recomposition issues | Find the `Recomposer` | `instances <pkg> androidx.compose.runtime.Recomposer` → `fields` to walk into `_state` / `snapshotInvalidations`. |
+| "Show me the Dagger/Hilt tree" / "what's wired in my DI graph?" / "which @Provides have actually been built?" / "which Activity owns this scope?" | One-shot component-tree dump | `hilt-tree <pkg> --prefix <your.app.package>` — lists every live `*CImpl`, its `@Module` instances, bindings split into resolved/unresolved/raw, and the owning Activity for non-singleton scopes. Works for Dagger/Hilt apps (Hilt is built on Dagger; the generated `*_HiltComponents_*$*Impl` classes are the same on the heap). See `core/recipes/hilt-component-tree.md`. |
 | "Why is this object still alive?" | Read its fields, then trace owners | `fields <pkg> <tag>`; chase `tag=` references. Snapshot diffing won't tell you *who* holds it; field walks will. |
 
 When the user's question doesn't fit a row, fall back to the generic
@@ -73,6 +74,7 @@ python3 <skill>/heapstream.py build      # one-time NDK build
 5. **Inspect** — `fields <tag>` / `string <tag>` / `methods <tag>` / `invoke <tag> <method>`.
 6. **For Kotlin patterns** — read the matching recipe before guessing field layouts:
    - `core/recipes/leak-activity.md` — Activity leak hunt (instances → mDestroyed → retainers chain)
+   - `core/recipes/hilt-component-tree.md` — live Hilt component / module / binding tree dump
    - `core/recipes/snapshot-diff.md` — "what grew during this flow" workflow
    - `core/recipes/kotlin-stateflow.md` — `_state$volatile` drill chain
    - `core/recipes/kotlin-collections.md` — ArrayList iterator, LinkedHashMap head→after
@@ -97,6 +99,8 @@ python3 <skill>/heapstream.py invoke <package> <tag> <method_name>
 python3 <skill>/heapstream.py class-of <package> <tag>
 python3 <skill>/heapstream.py retainers <package> <tag> [--limit N]
 python3 <skill>/heapstream.py statics <package> <tag>     # static fields of the tag's class
+python3 <skill>/heapstream.py hilt-tree <package> [--prefix com.example] [--top N]
+    # Live Hilt component → modules → bindings tree.
 
 # Snapshot diffs — capture two points, see what grew between them.
 python3 <skill>/heapstream.py snapshot save <package> <name> [--prefix com.example]
@@ -127,6 +131,11 @@ from core.lib import (
     read_stateflow_map_tag,   # StateFlow<Map<…>> → map tag
     traverse_linked_hash_map, # yields (key_tag, val_tag)
     read_json_element,        # JsonPrimitive → str
+    # Hilt / Dagger graph reconstruction:
+    find_hilt_components,     # → {scope: [fqcn, …]}
+    walk_hilt_component,      # → (modules, [ProviderInfo, …])
+    read_provider,            # one Provider field → ProviderInfo
+    find_scope_owner,         # ScopeCImpl → owning Activity/Fragment
 )
 from heapstream import (
     AgentConnection,

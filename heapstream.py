@@ -1000,6 +1000,131 @@ def cmd_retainers(args: argparse.Namespace) -> None:
 
 
 # ──────────────────────────────────────────────────────────────
+# Hilt component-tree CLI
+#
+# Reconstruct the live Hilt dependency graph from the heap: which components
+# are alive, which modules wire them, which @Provides bindings have been
+# resolved vs deferred, and which Activity/Fragment owns each scope.
+# Implementation lives in core.lib so other tools can reuse the decoding.
+# ──────────────────────────────────────────────────────────────
+
+def cmd_hilt_tree(args: argparse.Namespace) -> None:
+    # Lazy import so the CLI still loads when core/ is missing or broken.
+    from core.lib import (
+        HILT_SCOPES, find_hilt_components, find_scope_owner, walk_hilt_component,
+    )
+    from collections import Counter
+
+    conn = _connect_or_die(args)
+    try:
+        components_by_scope = find_hilt_components(conn, prefix=args.prefix)
+        any_found = any(components_by_scope.values())
+        if not any_found:
+            print(f"{C.YELLOW}No Hilt component-impl classes found"
+                  f"{' under prefix ' + args.prefix if args.prefix else ''}.{C.RESET}")
+            print(f"{C.DIM}Tip: pass --prefix <your.app.package> to bound the class scan.{C.RESET}")
+            return
+
+        for scope in HILT_SCOPES:
+            for fqcn in components_by_scope[scope]:
+                instances, total, _ = conn.instances(fqcn, limit=args.max_instances)
+                if total == 0:
+                    print(f"\n{C.DIM}[ {scope}: 0 live instances ]  ({fqcn.rsplit('.', 1)[-1]}){C.RESET}")
+                    continue
+
+                for idx, inst in enumerate(instances, start=1):
+                    suffix = f" #{idx}/{total}" if total > 1 else ""
+                    header = f"{scope}{suffix} — tag {inst.tag}"
+                    print(f"\n{C.BOLD}{'='*78}{C.RESET}")
+                    print(f"{C.BOLD}  {header}{C.RESET}")
+                    print(f"{C.BOLD}{'='*78}{C.RESET}")
+                    print(f"  {C.DIM}{fqcn}{C.RESET}")
+
+                    # Identify the real-world owner (Activity/Fragment/Service) for
+                    # non-singleton scopes — singletons are app-rooted, so skip.
+                    if scope != 'SingletonC':
+                        owner = find_scope_owner(conn, inst.tag)
+                        if owner:
+                            owner_tag, owner_cls = owner
+                            owner_short = owner_cls.rsplit('.', 1)[-1]
+                            print(f"  owner: {C.GREEN}{owner_short}{C.RESET} "
+                                  f"{C.DIM}(tag={owner_tag}) [{owner_cls}]{C.RESET}")
+
+                    modules, bindings = walk_hilt_component(conn, inst.tag)
+
+                    if modules:
+                        print(f"\n  {C.BOLD}Modules ({len(modules)}):{C.RESET}")
+                        name_w = max((len(n) for n, _, _ in modules), default=0)
+                        for fname, fqcn_mod, _tag in sorted(modules):
+                            short = fqcn_mod.rsplit('.', 1)[-1]
+                            pkg = '.'.join(fqcn_mod.split('.')[:-1])
+                            print(f"    • {fname:<{name_w}}  {short}"
+                                  f"   {C.DIM}[{pkg}]{C.RESET}")
+
+                    if not bindings:
+                        continue
+
+                    wrapper_counts: Counter[str] = Counter()
+                    resolved = []
+                    unresolved = []
+                    raw = []
+                    for b in bindings:
+                        wrap_short = b.wrapper_class.rsplit('.', 1)[-1].rsplit('$', 1)[-1]
+                        wrapper_counts[wrap_short] += 1
+                        if b.state == 'resolved':
+                            resolved.append(b)
+                        elif b.state == 'unresolved':
+                            unresolved.append(b)
+                        else:
+                            raw.append(b)
+
+                    print(f"\n  {C.BOLD}Bindings: {len(bindings)} total{C.RESET}")
+                    print(f"  Wrapper distribution:")
+                    for k, v in wrapper_counts.most_common():
+                        print(f"    {v:>4}  {k}")
+
+                    def _print_group(title: str, rows, render):
+                        if not rows: return
+                        print(f"\n  {title}: {len(rows)}")
+                        rows_sorted = sorted(rows, key=lambda b: b.field_name)
+                        for b in rows_sorted[:args.top]:
+                            print(render(b))
+                        if len(rows_sorted) > args.top:
+                            print(f"    {C.DIM}… +{len(rows_sorted) - args.top} more{C.RESET}")
+
+                    _print_group(
+                        f"{C.GREEN}Resolved{C.RESET} (instance built)",
+                        resolved,
+                        lambda b: (
+                            f"    [{b.wrapper_class.rsplit('.', 1)[-1]:<11}] "
+                            f"{b.field_name:<48} → "
+                            f"{(b.instance_class or '?').rsplit('.', 1)[-1]}"
+                        ),
+                    )
+                    _print_group(
+                        f"{C.YELLOW}Unresolved{C.RESET} (wrapped, get() not called)",
+                        unresolved,
+                        lambda b: (
+                            f"    [{b.wrapper_class.rsplit('.', 1)[-1]:<11}] "
+                            f"{b.field_name:<48} "
+                            f"{C.DIM}(switch id={b.switch_id if b.switch_id is not None else '?'}){C.RESET}"
+                        ),
+                    )
+                    _print_group(
+                        f"{C.CYAN}Raw{C.RESET} (no DoubleCheck/SingleCheck wrap)",
+                        raw,
+                        lambda b: (
+                            f"    [{(b.wrapper_class.rsplit('.', 1)[-1]).rsplit('$', 1)[-1]:<18}] "
+                            f"{b.field_name:<48}"
+                            + (f" {C.DIM}(switch id={b.switch_id}){C.RESET}" if b.switch_id is not None else "")
+                        ),
+                    )
+    finally:
+        conn.close()
+        conn.cleanup_forward()
+
+
+# ──────────────────────────────────────────────────────────────
 # Snapshot CLI
 # ──────────────────────────────────────────────────────────────
 
@@ -1254,6 +1379,33 @@ def main():
         help="Max retainers to return (default: 100)",
     )
 
+    # hilt-tree
+    p_hilt = sub.add_parser(
+        "hilt-tree",
+        help="Dump the live Hilt component/module/binding tree",
+        description=(
+            "Reconstruct the live Hilt dependency graph from the heap: which "
+            "*CImpl components are alive, which @Module instances wire them, "
+            "which bindings have been resolved vs deferred (DoubleCheck / "
+            "SingleCheck / SwitchingProvider), and which Activity/Fragment "
+            "owns each non-singleton scope. See core/recipes/hilt-component-tree.md."
+        ),
+    )
+    _add_common_args(p_hilt)
+    p_hilt.add_argument(
+        "--prefix", type=str, default=None,
+        help="Bound the class scan by FQCN prefix (e.g. 'com.example'). "
+             "Strongly recommended on large apps.",
+    )
+    p_hilt.add_argument(
+        "--top", type=int, default=20,
+        help="Max bindings to list per (component, state) group (default: 20)",
+    )
+    p_hilt.add_argument(
+        "--max-instances", type=int, default=10,
+        help="Max live instances to dump per component class (default: 10)",
+    )
+
     # snapshot
     p_snap = sub.add_parser(
         "snapshot",
@@ -1347,6 +1499,7 @@ def main():
         "class-of":  cmd_class_of,
         "retainers": cmd_retainers,
         "statics":   cmd_statics,
+        "hilt-tree": cmd_hilt_tree,
     }[args.command](args)
 
 
