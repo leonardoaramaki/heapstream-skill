@@ -43,7 +43,11 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -142,6 +146,110 @@ def build_agent(abi: Optional[str] = None) -> Path:
 
 
 # ──────────────────────────────────────────────────────────────
+# Prebuilt download
+# ──────────────────────────────────────────────────────────────
+
+def _read_package_json() -> Dict:
+    try:
+        return json.loads((Path(__file__).parent / "package.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _prebuilt_release_url() -> Optional[str]:
+    """Construct the GitHub release URL for the per-version prebuilt tarball.
+
+    Reads version + repo from package.json so forks/branches work transparently.
+    Returns None if we can't determine the URL — caller should fall back to a
+    local NDK build.
+    """
+    pkg = _read_package_json()
+    version = pkg.get("version")
+    repo_url = pkg.get("repository", {}).get("url", "")
+    m = re.search(r"github\.com[:/]([^/]+/[^/.]+)", repo_url)
+    if not m or not version:
+        return None
+    owner_repo = m.group(1)
+    return (f"https://github.com/{owner_repo}/releases/download/"
+            f"v{version}/heapstream-prebuilt-v{version}.tar.gz")
+
+
+def download_agent(abi: str) -> Optional[Path]:
+    """Fetch the prebuilt libheapstream.so for `abi` from the GitHub release
+    matching package.json's version. Returns the local .so path on success,
+    None on any failure so the caller can fall back to a local build.
+
+    Set HEAPSTREAM_NO_DOWNLOAD=1 to skip this step entirely (e.g. offline /
+    air-gapped environments where an NDK build is preferred).
+    """
+    if os.environ.get("HEAPSTREAM_NO_DOWNLOAD"):
+        return None
+
+    url = _prebuilt_release_url()
+    if not url:
+        return None
+
+    target = JVMTI_DIR / "build" / abi / AGENT_SO_NAME
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    print(f"{C.CYAN}Fetching prebuilt agent for {abi}...{C.RESET}")
+    print(f"{C.DIM}  {url}{C.RESET}")
+
+    member_suffix = f"/{abi}/{AGENT_SO_NAME}"
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+
+        with urllib.request.urlopen(url, timeout=30) as resp:
+            tmp_path.write_bytes(resp.read())
+
+        with tarfile.open(tmp_path, "r:gz") as tar:
+            wanted = None
+            for member in tar.getmembers():
+                if member.name.endswith(member_suffix):
+                    wanted = member
+                    break
+            if wanted is None:
+                print(f"{C.YELLOW}  No prebuilt for {abi} in release "
+                      f"tarball.{C.RESET}")
+                return None
+
+            extracted = tar.extractfile(wanted)
+            if extracted is None:
+                return None
+
+            # Atomic write so an interrupted download leaves no partial file.
+            staging = target.with_name(target.name + ".partial")
+            staging.write_bytes(extracted.read())
+            staging.chmod(0o755)
+            staging.replace(target)
+
+        size = target.stat().st_size
+        print(f"{C.GREEN}  ✓ {target.name} ({size:,} bytes){C.RESET}")
+        return target
+
+    except urllib.error.HTTPError as e:
+        print(f"{C.YELLOW}  HTTP {e.code} — no matching release. "
+              f"Will try local build.{C.RESET}")
+        return None
+    except urllib.error.URLError as e:
+        print(f"{C.YELLOW}  Network error ({e.reason}). "
+              f"Will try local build.{C.RESET}")
+        return None
+    except (tarfile.TarError, OSError) as e:
+        print(f"{C.YELLOW}  Tarball error: {e}. "
+              f"Will try local build.{C.RESET}")
+        return None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+# ──────────────────────────────────────────────────────────────
 # Data types for heap query results
 # ──────────────────────────────────────────────────────────────
 @dataclass
@@ -206,7 +314,11 @@ class AgentConnection:
         abi = get_device_abi()
         so_path = find_agent_so(abi)
         if so_path is None:
-            print(f"{C.YELLOW}No pre-built agent for {abi}, building...{C.RESET}")
+            # Try the GitHub release first — works without any NDK install.
+            so_path = download_agent(abi)
+        if so_path is None:
+            print(f"{C.YELLOW}Falling back to local NDK build for "
+                  f"{abi}...{C.RESET}")
             so_path = build_agent(abi)
 
         tmp_path = f"{DEVICE_TMP_DIR}/{AGENT_SO_NAME}"

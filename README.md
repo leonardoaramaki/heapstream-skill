@@ -10,36 +10,21 @@ own per-project helpers on top via the extension pattern below.
 
 ## Install
 
-### Via the skills CLI (recommended)
-
 ```bash
 npx skills add github:leonardoaramaki/heapstream-skill
 ```
 
-This drops the skill at `.claude/skills/heapstream/` in your project.
+That's the whole install. The native JVMTI agent (`libheapstream.so`) is
+fetched from the matching GitHub release on first attach — **no NDK setup
+required.** Prebuilts ship for `arm64-v8a`, `armeabi-v7a`, and `x86_64`, so
+both physical devices and the standard Android emulator are covered.
 
-### Manual
+Manual clone (equivalent):
 
 ```bash
 git clone https://github.com/leonardoaramaki/heapstream-skill.git \
   ~/.claude/skills/heapstream
 ```
-
-## One-time build
-
-The native JVMTI agent (`libheapstream.so`) is built lazily on first use, but
-you can also build it explicitly:
-
-```bash
-python3 ~/.claude/skills/heapstream/heapstream.py build
-```
-
-Requires:
-- Android NDK (set `ANDROID_NDK_HOME` or have `ndk-build` on `PATH`).
-- CMake 3.10+.
-
-The build produces `jvmti/build/<abi>/libheapstream.so` for `arm64-v8a` and
-`x86_64` by default.
 
 ## Prerequisites at query time
 
@@ -47,6 +32,34 @@ The build produces `jvmti/build/<abi>/libheapstream.so` for `arm64-v8a` and
 - The target app is **debuggable** (debug build) or the device is rooted —
   JVMTI attach requires one of the two.
 - Android **8.0+ (API 26)** on the device.
+
+(That's it. No NDK, no Python deps beyond stdlib, no Java/Kotlin install.)
+
+## How `libheapstream.so` gets there
+
+First time you query a device, `heapstream.py` looks for a cached
+`jvmti/build/<abi>/libheapstream.so`. If missing, it tries — in order:
+
+1. **Download** the prebuilt for the device's ABI from
+   `https://github.com/<owner>/<repo>/releases/download/v<version>/heapstream-prebuilt-v<version>.tar.gz`
+   (owner/repo and version are read from `package.json`, so forks work
+   without modification).
+2. **Build from source** via `jvmti/build.sh` if the download fails. This
+   requires an Android NDK install — only used as a fallback.
+
+Set `HEAPSTREAM_NO_DOWNLOAD=1` to skip step 1 entirely (offline or air-gapped
+environments where you want the NDK build path deterministic).
+
+You can also pre-warm the cache explicitly:
+
+```bash
+# Force an NDK build for both ABIs:
+python3 ~/.claude/skills/heapstream/heapstream.py build
+
+# Or pull the prebuilts manually:
+curl -L https://github.com/leonardoaramaki/heapstream-skill/releases/latest/download/heapstream-prebuilt-v0.2.0.tar.gz \
+  | tar -xz -C ~/.claude/skills/heapstream/jvmti/build --strip-components=1
+```
 
 ## Usage
 
