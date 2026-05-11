@@ -8,6 +8,46 @@ many `MyService` objects are alive?"* or *"what's the current value of the
 Project-agnostic: works with any debuggable Android app on API 26+. Layer your
 own per-project helpers on top via the extension pattern below.
 
+## How it works — and why your app needs no changes
+
+heapstream attaches a JVMTI (JVM Tool Interface) agent to your running app via
+`adb shell am attach-agent`. JVMTI is the same instrumentation API used by
+Android Studio's profiler and debuggers — it's part of ART, the Android
+runtime, on every device with API 26+.
+
+**You add nothing to your app:**
+
+- No Gradle dependency.
+- No SDK init in `Application.onCreate`.
+- No manifest entry, plugin, or build flag.
+- Nothing ships in your APK.
+
+The only requirement is that the build is **debuggable**
+(`android:debuggable="true"`, set automatically for any `debug` variant) or
+the device is rooted. JVMTI attach is blocked on release builds for the same
+reason debuggers are: ART refuses to expose its internals to instrumentation
+on production-signed apps.
+
+What happens when you run a query:
+
+1. `heapstream.py` pushes `libheapstream.so` to `/data/local/tmp/<pkg>/`.
+2. `am attach-agent <pkg> <path>` tells ART to load the agent into the
+   running process. The agent opens a Unix socket; the Python driver reaches
+   it via `adb forward`.
+3. Each command (`instances`, `fields`, `retainers`, …) maps to a JVMTI
+   primitive (`IterateThroughHeap`, `GetObjectsWithTags`, `GetFieldValue`,
+   `FollowReferences`). The agent sees exactly what the GC sees — every
+   reachable object with its real class, fields, and identity hash. No
+   bytecode rewriting, no sampling, no probes.
+4. The agent stays loaded for the lifetime of the process; subsequent queries
+   reuse the existing socket. When the process is killed, it's gone — no
+   persistent footprint on the device, nothing baked into your build.
+
+Because the agent loads at attach time, **the first query after launching the
+app is the first time anything related to heapstream runs inside your
+process** — your app behaves identically whether heapstream exists or not
+until you point a query at it.
+
 ## Install
 
 ```bash
