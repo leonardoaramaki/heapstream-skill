@@ -81,7 +81,7 @@ First time you query a device, `heapstream.py` looks for a cached
 `jvmti/build/<abi>/libheapstream.so`. If missing, it tries — in order:
 
 1. **Download** the prebuilt for the device's ABI from
-   `https://github.com/<owner>/<repo>/releases/download/v<version>/heapstream-prebuilt-v<version>.tar.gz`
+   `https://github.com/leonardoaramaki/heapstream-skill/releases/download/v<version>/heapstream-prebuilt-v<version>.tar.gz`
    (owner/repo and version are read from `package.json`, so forks work
    without modification).
 2. **Build from source** via `jvmti/build.sh` if the download fails. This
