@@ -100,9 +100,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        abi: [arm64-v8a, armeabi-v7a, x86_64]
+        include:
+          - abi: arm64-v8a
+            triple: aarch64-linux-android
+          - abi: armeabi-v7a
+            triple: armv7-linux-androideabi
+          - abi: x86_64
+            triple: x86_64-linux-android
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
 
       - name: Install Android NDK
         id: ndk
@@ -203,8 +214,8 @@ jobs:
           {
             echo "heapstream prebuilt JVMTI agents — $tag"
             echo "Built from: $GITHUB_SHA"
-            echo "NDK:        r26d"
-            echo "Platform:   android-26 (CMAKE_BUILD_TYPE=Release, stripped)"
+            echo "Toolchain:  Rust stable (cargo --release, stripped) + NDK r26d clang linker"
+            echo "Platform:   android-26"
             echo
             echo "Layout:"
             (cd "$stage" && find . -type f | sort)

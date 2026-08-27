@@ -1,5 +1,6 @@
 # Native agent build artifacts
 jvmti/build/
+jvmti/target/
 *.so
 
 # Python

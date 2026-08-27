@@ -1,6 +1,6 @@
 {
   "name": "@leonardoaramaki/heapstream-skill",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Claude Code skill that gives the assistant fast, targeted access to the live heap of any running Android app via a JVMTI agent.",
   "keywords": [
     "claude-code",
@@ -28,9 +28,10 @@
     "LICENSE",
     "heapstream.py",
     "core/",
-    "jvmti/CMakeLists.txt",
+    "jvmti/Cargo.toml",
+    "jvmti/Cargo.lock",
     "jvmti/build.sh",
-    "jvmti/heapstream_agent.c",
+    "jvmti/src/",
     "jvmti/jvmti.h"
   ],
   "skill": {

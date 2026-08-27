@@ -1,0 +1,22 @@
+[package]
+name = "heapstream-agent"
+version = "0.4.0"
+edition = "2021"
+license = "MIT"
+description = "heapstream JVMTI agent — targeted live-heap inspection for Android apps"
+publish = false
+
+[lib]
+name = "heapstream"
+crate-type = ["cdylib"]
+
+[dependencies]
+jni-sys = "0.3"
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -23,6 +23,7 @@ When investigating a new app:
 | [`kotlin-collections.md`](kotlin-collections.md) | ArrayList via `iterator()`, LinkedHashMap via `head→after` |
 | [`kotlinx-serialization.md`](kotlinx-serialization.md) | Reading `JsonElement` / `JsonPrimitive` content |
 | [`invoke-methods.md`](invoke-methods.md) | Calling no-arg methods, parsing tag responses |
+| [`alloc-stream.md`](alloc-stream.md) | Realtime allocation streaming — "what's allocating right now" |
 
 ## Building blocks (`core/lib.py`)
 

@@ -6,7 +6,7 @@ Builds, pushes, and attaches a JVMTI agent to a running Android app process,
 then communicates over a socket for heap queries.
 
 Usage:
-    # Build the native agent (requires Android NDK)
+    # Build the native agent (requires Rust toolchain + Android NDK)
     python3 heapstream.py build
 
     # Attach and open interactive session
@@ -27,9 +27,12 @@ Usage:
     # Resolve a String object's value
     python3 heapstream.py string com.example.app <tag>
 
+    # Stream allocations in realtime
+    python3 heapstream.py allocs com.example.app --prefix com.example
+
 Requirements:
     - adb in PATH with a connected device
-    - Android NDK (for build only)
+    - Rust toolchain + Android NDK (for build only)
     - Target app must be debuggable OR device must be rooted
     - Android 8.0+ (API 26) for JVMTI support
 """
@@ -278,6 +281,14 @@ class MethodInfo:
 
 
 @dataclass
+class AllocEvent:
+    """One sampled allocation from the live allocation stream."""
+    size: int      # object size in bytes
+    fqcn: str      # class being allocated
+    thread: str    # allocating thread's name
+
+
+@dataclass
 class Retainer:
     """One incoming reference into a target object."""
     kind: str               # FIELD, STATIC_FIELD, ARRAY_ELEMENT, ROOT_*, etc.
@@ -304,6 +315,7 @@ class AgentConnection:
         self.package = package
         self.port = port
         self._sock: Optional[socket.socket] = None
+        self._rbuf = b""
 
     # -- lifecycle --
 
@@ -414,15 +426,18 @@ class AgentConnection:
             lines.append(line)
 
     def _recv_line(self) -> str:
-        buf = b""
+        """Read one \\n-terminated line. Buffered — a must for the allocation
+        stream, where thousands of lines/second can arrive."""
         while True:
-            chunk = self._sock.recv(1)
+            nl = self._rbuf.find(b"\n")
+            if nl >= 0:
+                line = self._rbuf[:nl]
+                self._rbuf = self._rbuf[nl + 1:]
+                return line.decode("utf-8", errors="replace").rstrip("\r")
+            chunk = self._sock.recv(65536)
             if not chunk:
                 raise RuntimeError("Connection closed by agent")
-            if chunk == b"\n":
-                break
-            buf += chunk
-        return buf.decode("utf-8", errors="replace").rstrip("\r")
+            self._rbuf += chunk
 
     # -- Phase 1 commands --
 
@@ -584,6 +599,88 @@ class AgentConnection:
         if m:
             total = int(m.group(1))
         return rows, total
+
+    # -- allocation streaming --
+
+    @staticmethod
+    def _parse_alloc_line(line: str) -> Optional[AllocEvent]:
+        parts = line.split("\t")
+        if len(parts) < 2:
+            return None
+        try:
+            size = int(parts[0])
+        except ValueError:
+            return None
+        thread = parts[2] if len(parts) >= 3 else ""
+        return AllocEvent(size=size, fqcn=parts[1], thread=thread)
+
+    def alloc_stream_start(self, prefix: Optional[str] = None,
+                           sample: int = 1) -> str:
+        """Start the realtime allocation stream.
+
+        The agent enables JVMTI VMObjectAlloc events (ART fires these for
+        every managed allocation) and pushes one line per sampled allocation
+        until alloc_stream_stop(). Expect app slowdown while active — ART
+        drops out of its fast-path allocators.
+
+        `sample=N` records every Nth allocation; `prefix` filters by FQCN
+        prefix agent-side. Returns the agent's "OK streaming ..." line.
+        """
+        cmd = f"ALLOC_STREAM {max(1, int(sample))}"
+        if prefix:
+            cmd += f" {prefix}"
+        resp = self.send_command(cmd)
+        if not resp.startswith("OK"):
+            raise RuntimeError(resp)
+        return resp
+
+    def alloc_events(self, tick: float = 0.5):
+        """Yield AllocEvent items from an active stream.
+
+        Yields None on idle ticks (no event within `tick` seconds) so callers
+        can check deadlines / stop conditions. Returns when the agent sends
+        END (i.e. after alloc_stream_stop() from another path, or an agent-
+        side shutdown). Breaking out of the generator is fine — follow up
+        with alloc_stream_stop() to drain the stream to its END marker.
+        """
+        prev_timeout = self._sock.gettimeout()
+        self._sock.settimeout(tick)
+        try:
+            while True:
+                try:
+                    line = self._recv_line()
+                except socket.timeout:
+                    yield None
+                    continue
+                if line.startswith("END"):
+                    return
+                if line.startswith("ERR"):
+                    raise RuntimeError(line)
+                ev = self._parse_alloc_line(line)
+                if ev is not None:
+                    yield ev
+        finally:
+            self._sock.settimeout(prev_timeout)
+
+    def alloc_stream_stop(self) -> Tuple[List[AllocEvent], str]:
+        """Stop an active allocation stream.
+
+        Sends ALLOC_STOP and consumes the remaining buffered event lines up
+        to the END marker. Returns (tail_events, end_line) where end_line is
+        "END <sent> dropped=<n> seen=<n>".
+        """
+        if self._sock is None:
+            raise RuntimeError("Not connected")
+        self._sock.settimeout(10.0)
+        self._sock.sendall(b"ALLOC_STOP\n")
+        tail: List[AllocEvent] = []
+        while True:
+            line = self._recv_line()
+            if line.startswith("END") or line.startswith("ERR"):
+                return tail, line
+            ev = self._parse_alloc_line(line)
+            if ev is not None:
+                tail.append(ev)
 
     # -- cleanup --
 
@@ -1000,6 +1097,136 @@ def cmd_retainers(args: argparse.Namespace) -> None:
 
 
 # ──────────────────────────────────────────────────────────────
+# Realtime allocation stream CLI
+# ──────────────────────────────────────────────────────────────
+
+def _print_alloc_table(agg: Dict[str, List[int]], top: int) -> None:
+    """Per-class aggregate table, sorted by total bytes."""
+    rows = sorted(agg.items(), key=lambda kv: kv[1][1], reverse=True)[:top]
+    if not rows:
+        print(f"  {C.DIM}(no allocations seen yet){C.RESET}")
+        return
+    fqcn_w = min(64, max(len(k) for k, _ in rows))
+    print(f"{C.BOLD}{'Class':<{fqcn_w}}  {'Count':>10}  {'Bytes':>12}{C.RESET}")
+    print("─" * fqcn_w + "  " + "─" * 10 + "  " + "─" * 12)
+    for fqcn, (count, nbytes) in rows:
+        name = fqcn if len(fqcn) <= fqcn_w else "…" + fqcn[-(fqcn_w - 1):]
+        print(f"{name:<{fqcn_w}}  {count:>10}  {fmt_bytes(nbytes):>12}")
+
+
+def cmd_allocs(args: argparse.Namespace) -> None:
+    conn = _connect_or_die(args)
+    agg: Dict[str, List[int]] = {}   # fqcn -> [count, bytes]
+    total_events = 0
+    total_bytes = 0
+    start = time.monotonic()
+    deadline = start + args.duration if args.duration else None
+    end_line = ""
+    jsonl = args.format == "jsonl"
+    live = args.summary and not jsonl
+    is_tty = sys.stdout.isatty()
+    last_draw = 0.0
+
+    def record(ev: AllocEvent) -> None:
+        nonlocal total_events, total_bytes
+        total_events += 1
+        total_bytes += ev.size
+        entry = agg.setdefault(ev.fqcn, [0, 0])
+        entry[0] += 1
+        entry[1] += ev.size
+
+    def emit(ev: AllocEvent) -> None:
+        if jsonl:
+            print(json.dumps({"size": ev.size, "class": ev.fqcn,
+                              "thread": ev.thread}), flush=True)
+        elif not live:
+            thr = f"  {C.DIM}[{ev.thread}]{C.RESET}" if ev.thread else ""
+            print(f"  {fmt_bytes(ev.size):>10}  {ev.fqcn}{thr}")
+
+    try:
+        try:
+            ok = conn.alloc_stream_start(prefix=args.prefix, sample=args.sample)
+        except RuntimeError as e:
+            print(f"{C.RED}{e}{C.RESET}")
+            if "unknown command" in str(e):
+                print(f"{C.DIM}Hint: the attached agent predates ALLOC_STREAM. "
+                      f"Force-stop the app and re-attach to load the new "
+                      f"libheapstream.so.{C.RESET}")
+            return
+
+        if not jsonl:
+            scope = f" prefix={args.prefix}" if args.prefix else ""
+            rate = f" sample=1/{args.sample}" if args.sample > 1 else ""
+            until = f" for {args.duration:g}s" if args.duration else " (Ctrl-C to stop)"
+            print(f"{C.CYAN}Streaming allocations{scope}{rate}{until}...{C.RESET}")
+            print(f"{C.DIM}{ok}{C.RESET}")
+
+        try:
+            for ev in conn.alloc_events(tick=0.3):
+                if ev is not None:
+                    record(ev)
+                    emit(ev)
+                now = time.monotonic()
+                if live and now - last_draw >= args.interval:
+                    last_draw = now
+                    if is_tty:
+                        sys.stdout.write("\033[H\033[2J")
+                    elapsed = now - start
+                    print(f"{C.BOLD}allocations — {total_events} events, "
+                          f"{fmt_bytes(total_bytes)}, "
+                          f"{total_events / elapsed if elapsed > 0 else 0:.0f} ev/s"
+                          f"{C.RESET}\n")
+                    _print_alloc_table(agg, args.top)
+                if deadline is not None and now >= deadline:
+                    break
+        except KeyboardInterrupt:
+            pass
+
+        tail, end_line = conn.alloc_stream_stop()
+        for ev in tail:
+            record(ev)
+            emit(ev)
+    finally:
+        conn.close()
+        conn.cleanup_forward()
+
+    elapsed = time.monotonic() - start
+    dropped = 0
+    seen = total_events
+    m = re.search(r"dropped=(\d+)", end_line)
+    if m:
+        dropped = int(m.group(1))
+    m = re.search(r"seen=(\d+)", end_line)
+    if m:
+        seen = int(m.group(1))
+
+    if jsonl:
+        print(json.dumps({"summary": {
+            "events": total_events, "bytes": total_bytes,
+            "dropped": dropped, "seen": seen,
+            "elapsed_sec": round(elapsed, 3),
+            "classes": {k: {"count": v[0], "bytes": v[1]}
+                        for k, v in sorted(agg.items(),
+                                           key=lambda kv: kv[1][1],
+                                           reverse=True)},
+        }}))
+        return
+
+    print()
+    _print_alloc_table(agg, args.top)
+    hidden = len(agg) - min(len(agg), args.top)
+    summary = (f"{total_events} allocations / {fmt_bytes(total_bytes)} "
+               f"in {elapsed:.1f}s ({total_events / elapsed if elapsed > 0 else 0:.0f} ev/s)")
+    if args.sample > 1:
+        summary += f", sampled 1/{args.sample} of {seen} seen"
+    if dropped:
+        summary += f", {C.YELLOW}{dropped} dropped{C.RESET} (agent buffer full)"
+    if hidden:
+        summary += f"; {hidden} more classes (use --top)"
+    print(f"\n{C.DIM}{summary}{C.RESET}")
+
+
+# ──────────────────────────────────────────────────────────────
 # Hilt component-tree CLI
 #
 # Reconstruct the live Hilt dependency graph from the heap: which components
@@ -1299,8 +1526,8 @@ def main():
 
     # build
     p_build = sub.add_parser("build", help="Build the JVMTI agent .so")
-    p_build.add_argument("--abi", choices=["arm64-v8a", "x86_64"],
-                         help="Build for a single ABI (default: both)")
+    p_build.add_argument("--abi", choices=["arm64-v8a", "armeabi-v7a", "x86_64"],
+                         help="Build for a single ABI (default: arm64-v8a + x86_64)")
 
     # attach
     p_attach = sub.add_parser("attach", help="Attach and open interactive session")
@@ -1377,6 +1604,50 @@ def main():
     p_retainers.add_argument(
         "--limit", type=int, default=100,
         help="Max retainers to return (default: 100)",
+    )
+
+    # allocs
+    p_allocs = sub.add_parser(
+        "allocs",
+        help="Stream object allocations in realtime",
+        description=(
+            "Stream every (sampled) object allocation live from the running "
+            "app via JVMTI VMObjectAlloc events. Ctrl-C (or --duration) "
+            "stops the stream and prints a per-class aggregate. NOTE: while "
+            "streaming, ART leaves its fast-path allocators, so expect the "
+            "app to slow down — scope with --prefix and/or --sample."
+        ),
+    )
+    _add_common_args(p_allocs)
+    p_allocs.add_argument(
+        "--prefix", type=str, default=None,
+        help="Only stream classes whose FQCN starts with this prefix "
+             "(filtered agent-side; e.g. 'com.example').",
+    )
+    p_allocs.add_argument(
+        "--sample", type=int, default=1,
+        help="Record every Nth allocation (default: 1 = all). Use 10-100 "
+             "on hot paths to cut overhead.",
+    )
+    p_allocs.add_argument(
+        "--duration", type=float, default=None,
+        help="Stop automatically after this many seconds (default: until Ctrl-C)",
+    )
+    p_allocs.add_argument(
+        "--summary", action="store_true",
+        help="Live-updating per-class table instead of one line per event",
+    )
+    p_allocs.add_argument(
+        "--interval", type=float, default=1.0,
+        help="Refresh interval for --summary, in seconds (default: 1.0)",
+    )
+    p_allocs.add_argument(
+        "--top", type=int, default=25,
+        help="Rows in the aggregate table (default: 25)",
+    )
+    p_allocs.add_argument(
+        "--format", choices=["text", "jsonl"], default="text",
+        help="jsonl: one JSON object per event plus a final summary object",
     )
 
     # hilt-tree
@@ -1499,6 +1770,7 @@ def main():
         "class-of":  cmd_class_of,
         "retainers": cmd_retainers,
         "statics":   cmd_statics,
+        "allocs":    cmd_allocs,
         "hilt-tree": cmd_hilt_tree,
     }[args.command](args)
 

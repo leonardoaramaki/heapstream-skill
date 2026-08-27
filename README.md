@@ -84,8 +84,9 @@ First time you query a device, `heapstream.py` looks for a cached
    `https://github.com/leonardoaramaki/heapstream-skill/releases/download/v<version>/heapstream-prebuilt-v<version>.tar.gz`
    (owner/repo and version are read from `package.json`, so forks work
    without modification).
-2. **Build from source** via `jvmti/build.sh` if the download fails. This
-   requires an Android NDK install — only used as a fallback.
+2. **Build from source** via `jvmti/build.sh` if the download fails. The
+   agent is a Rust crate; the fallback build needs a Rust toolchain
+   (rustup/cargo) plus an Android NDK (used only as the cross-linker).
 
 Set `HEAPSTREAM_NO_DOWNLOAD=1` to skip step 1 entirely (offline or air-gapped
 environments where you want the NDK build path deterministic).
@@ -93,7 +94,7 @@ environments where you want the NDK build path deterministic).
 You can also pre-warm the cache explicitly:
 
 ```bash
-# Force an NDK build for both ABIs:
+# Force a from-source build for both ABIs (Rust toolchain + NDK):
 python3 ~/.claude/skills/heapstream/heapstream.py build
 
 # Or pull the prebuilts manually:
@@ -130,7 +131,20 @@ python3 $HS snapshot save $PKG before --prefix com.example
 # …run the suspected flow a few times…
 python3 $HS snapshot save $PKG after  --prefix com.example
 python3 $HS snapshot diff $PKG before after
+
+# "What's allocating right now?" — realtime allocation stream
+python3 $HS allocs $PKG                          # every allocation, live; Ctrl-C to stop
+python3 $HS allocs $PKG --prefix com.example     # only your classes (filtered in-process)
+python3 $HS allocs $PKG --summary --duration 10  # live per-class table for 10s
+python3 $HS allocs $PKG --sample 50 --format jsonl   # 1-in-50 sample, machine-readable
 ```
+
+`allocs` taps JVMTI `VMObjectAlloc` events — on ART these fire for every
+managed allocation — and streams `(size, class, thread)` rows over the
+socket, ending with a per-class aggregate. While a stream is active the
+runtime leaves its fast-path allocators, so the app runs slower; scope with
+`--prefix`/`--sample` and keep sessions short. The instrumentation is fully
+removed the moment the stream stops. See `core/recipes/alloc-stream.md`.
 
 ### Python API
 
@@ -230,9 +244,12 @@ running your extension scripts over inline Python.
 
 ## What this is built on
 
-- **JVMTI** (`heapstream_agent.c`) — attaches to the app process via
-  `am attach-agent`, exposes a tiny socket protocol (`PING / LIST_CLASSES /
-  INSTANCES / FIELDS / STRING / METHODS / INVOKE / QUIT`).
+- **JVMTI agent** (`jvmti/` — a Rust cdylib) — attaches to the app process
+  via `am attach-agent`, exposes a tiny socket protocol (`PING /
+  LIST_CLASSES / INSTANCES / FIELDS / STRING / METHODS / INVOKE / RETAINERS /
+  STATICS / ALLOC_STREAM / QUIT`). The JVMTI FFI surface is hand-written in
+  `jvmti/src/jvmti.rs`, transcribed from the `jvmti.h` kept in-repo as the
+  ABI reference.
 - **`heapstream.py`** — Python driver that pushes/loads the agent, sets up
   the adb forward, and wraps the protocol as `AgentConnection`.
 - **`core/lib.py`** — Kotlin/JVM pattern helpers built on top of

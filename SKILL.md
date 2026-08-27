@@ -1,6 +1,6 @@
 ---
 name: heapstream
-description: Debug live Android memory state of a running app — find Activity/Fragment leaks, audit Bitmap usage, inspect coroutine jobs and Compose state, reconstruct the live Dagger/Hilt component+module+binding tree, and answer "what grew during this flow" questions via heap snapshot diffs. Driven by a JVMTI agent. Use when the user reports memory growth, suspected leaks, retained UI components, OOMs, slowdowns over time, wants to inspect/compare live object state, or wants to see what's wired in their DI graph on a connected device or emulator. Triggers on phrases like "find my Activity leak", "why is X still alive", "what's holding this Fragment", "memory keeps growing", "audit bitmap memory", "what grew during", "heap snapshot", "live coroutine jobs", "check the heap", "find instances of", "inspect object", "dagger tree", "hilt tree", "hilt graph", "component tree", "what's wired in dagger", "which @Provides are live", "which Activity owns this scope".
+description: Debug live Android memory state of a running app — find Activity/Fragment leaks, audit Bitmap usage, inspect coroutine jobs and Compose state, reconstruct the live Dagger/Hilt component+module+binding tree, stream object allocations in realtime, and answer "what grew during this flow" questions via heap snapshot diffs. Driven by a JVMTI agent. Use when the user reports memory growth, suspected leaks, retained UI components, OOMs, slowdowns over time, allocation churn, wants to inspect/compare live object state, or wants to see what's wired in their DI graph on a connected device or emulator. Triggers on phrases like "find my Activity leak", "why is X still alive", "what's holding this Fragment", "memory keeps growing", "audit bitmap memory", "what grew during", "heap snapshot", "live coroutine jobs", "check the heap", "find instances of", "inspect object", "dagger tree", "hilt tree", "hilt graph", "component tree", "what's wired in dagger", "which @Provides are live", "which Activity owns this scope", "stream allocations", "what's allocating", "allocation churn", "watch allocations live", "GC pressure".
 argument-hint: <heap question, e.g. "what grew between login and logout?">
 ---
 
@@ -30,6 +30,7 @@ that matches the user's symptom and follow its command sequence.
 | "What's in this list/map right now?" | Walk the collection | See `core/recipes/kotlin-collections.md`. |
 | "Compose state inspection" / recomposition issues | Find the `Recomposer` | `instances <pkg> androidx.compose.runtime.Recomposer` → `fields` to walk into `_state` / `snapshotInvalidations`. |
 | "Show me the Dagger/Hilt tree" / "what's wired in my DI graph?" / "which @Provides have actually been built?" / "which Activity owns this scope?" | One-shot component-tree dump | `hilt-tree <pkg> --prefix <your.app.package>` — lists every live `*CImpl`, its `@Module` instances, bindings split into resolved/unresolved/raw, and the owning Activity for non-singleton scopes. Works for Dagger/Hilt apps (Hilt is built on Dagger; the generated `*_HiltComponents_*$*Impl` classes are the same on the heap). See `core/recipes/hilt-component-tree.md`. |
+| "What's allocating *right now*?" / allocation churn while scrolling / GC pressure on a screen | Realtime allocation stream | `allocs <pkg> --duration 10 --summary` while driving the flow — live per-class table of every (sampled) allocation with thread attribution. Scope with `--prefix com.example`, thin with `--sample 50` on hot paths. See `core/recipes/alloc-stream.md`. Diffs show what *survived*; the stream shows what was *created* (incl. garbage). |
 | "Why is this object still alive?" | Read its fields, then trace owners | `fields <pkg> <tag>`; chase `tag=` references. Snapshot diffing won't tell you *who* holds it; field walks will. |
 
 When the user's question doesn't fit a row, fall back to the generic
@@ -54,14 +55,16 @@ The skill ships with three pieces, all under the directory you installed it to
 | Path | Purpose |
 |------|---------|
 | `<skill>/heapstream.py` | Low-level CLI driver (attach lifecycle, ADB plumbing, raw queries). |
-| `<skill>/jvmti/` | Native JVMTI agent (C source + build script). |
+| `<skill>/jvmti/` | Native JVMTI agent (Rust crate + build script). |
 | `<skill>/core/lib.py` | Generic Kotlin/JVM pattern helpers (StateFlow, LinkedHashMap, value-class, JsonElement, ArrayList). |
 | `<skill>/core/recipes/*.md` | Pattern guides — read these before drilling into a new domain. |
 
-After install, the user runs once:
+On first attach, `heapstream.py` downloads the prebuilt `libheapstream.so`
+for the device's ABI from the matching GitHub release. If that fails (or
+`HEAPSTREAM_NO_DOWNLOAD=1` is set), it falls back to building from source:
 
 ```bash
-python3 <skill>/heapstream.py build      # one-time NDK build
+python3 <skill>/heapstream.py build      # needs Rust toolchain + Android NDK
 ```
 
 ## Investigation workflow
@@ -76,6 +79,7 @@ python3 <skill>/heapstream.py build      # one-time NDK build
    - `core/recipes/leak-activity.md` — Activity leak hunt (instances → mDestroyed → retainers chain)
    - `core/recipes/hilt-component-tree.md` — live Hilt component / module / binding tree dump
    - `core/recipes/snapshot-diff.md` — "what grew during this flow" workflow
+   - `core/recipes/alloc-stream.md` — realtime allocation streaming ("what's allocating right now")
    - `core/recipes/kotlin-stateflow.md` — `_state$volatile` drill chain
    - `core/recipes/kotlin-collections.md` — ArrayList iterator, LinkedHashMap head→after
    - `core/recipes/kotlin-value-class.md` — inlined vs boxed wrappers
@@ -101,6 +105,11 @@ python3 <skill>/heapstream.py retainers <package> <tag> [--limit N]
 python3 <skill>/heapstream.py statics <package> <tag>     # static fields of the tag's class
 python3 <skill>/heapstream.py hilt-tree <package> [--prefix com.example] [--top N]
     # Live Hilt component → modules → bindings tree.
+
+# Realtime allocation stream — Ctrl-C or --duration ends it with a per-class
+# aggregate. --summary renders a live-updating table instead of raw events.
+python3 <skill>/heapstream.py allocs <package> [--prefix com.example]
+    [--sample N] [--duration S] [--summary] [--top N] [--format jsonl]
 
 # Snapshot diffs — capture two points, see what grew between them.
 python3 <skill>/heapstream.py snapshot save <package> <name> [--prefix com.example]
@@ -153,6 +162,13 @@ try:
     rows, total = conn.retainers(tag=42)       # → ([Retainer, …], total)
     statics = conn.statics(tag=42)             # → List[FieldInfo] (statics of the class)
 
+    # Realtime allocation stream — see core/recipes/alloc-stream.md
+    conn.alloc_stream_start(prefix='com.example', sample=1)
+    for ev in conn.alloc_events(tick=0.5):     # AllocEvent(size, fqcn, thread), None on idle
+        if ev and should_stop:
+            break
+    tail, end = conn.alloc_stream_stop()       # drains to "END <n> dropped=… seen=…"
+
     # Snapshot diff — see core/recipes/snapshot-diff.md
     before = take_snapshot(conn, prefix='com.example')   # → {fqcn: (count, bytes)}
     save_snapshot(pkg, 'before', before, prefix='com.example')
@@ -195,7 +211,9 @@ that pins their package pattern, then build helpers as patterns emerge.
 | `attach-agent failed` | Non-debuggable app on a non-rooted device | Use a debug build, or rooted device/emulator. |
 | `Heap agent did not respond to PING` | Agent crashed mid-load | `adb logcat -s heapstream` for the C agent's logs. |
 | Loop hangs on `invoke` | Method threw or returned a deadlocked future | Always wrap `invoke` calls scanning many objects in try/except. |
-| `ERR unknown command` for `RETAINERS`/`CLASS_OF` | Stale `libheapstream.so` from before these commands existed | Rebuild: `python3 <skill>/heapstream.py build`, force-restart the app, re-attach. |
+| `ERR unknown command` for `RETAINERS`/`CLASS_OF`/`ALLOC_STREAM` | Stale `libheapstream.so` from before these commands existed | Re-fetch/rebuild the agent, `am force-stop <pkg>`, relaunch, re-attach (the agent stays loaded for the process lifetime). |
+| `ERR allocation stream already active` | Another client (or an orphaned one) left a stream running | Wait for it to stop, or force-stop + relaunch the app. |
+| App noticeably slow during `allocs` | Expected — ART leaves fast-path allocation while streaming | Scope with `--prefix`, add `--sample 50`, keep sessions short. Overhead fully disappears when the stream stops. |
 | App crashes during `classes` / `snapshot save` with `runtime.cc:709` and `JNIEnvExt::AddLocalReference` in the stack | Stale `.so` from before the JNI local-frame fix — ART's `GetLoadedClasses` overflows the local-ref table on big apps (10k+ classes) and aborts the process | Rebuild + `am force-stop <pkg>` and re-attach. As an immediate workaround, scope with `--prefix com.example` to skip full enumeration. |
 
 ## What to investigate: $ARGUMENTS
