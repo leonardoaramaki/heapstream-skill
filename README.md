@@ -135,9 +135,17 @@ python3 $HS snapshot diff $PKG before after
 # "What's allocating right now?" — realtime allocation stream
 python3 $HS allocs $PKG                          # every allocation, live; Ctrl-C to stop
 python3 $HS allocs $PKG --prefix com.example     # only your classes (filtered in-process)
+python3 $HS allocs $PKG --exclude io.noisy.sdk   # drop a noisy package (repeatable)
 python3 $HS allocs $PKG --summary --duration 10  # live per-class table for 10s
 python3 $HS allocs $PKG --sample 50 --format jsonl   # 1-in-50 sample, machine-readable
 ```
+
+Every mode also reports the app's **Anonymous RSS + Swap vs total device
+RAM** (the OOM-relevant footprint), sampled in-process ~1/s, with a Δ since
+stream start. With the optional `textual` package installed
+(`pip install textual`), `--summary` becomes a full TUI with a memory gauge
+and key bindings (`q` quit, `s` cycle sort); without it, a flicker-free
+ANSI table is used.
 
 `allocs` taps JVMTI `VMObjectAlloc` events — on ART these fire for every
 managed allocation — and streams `(size, class, thread)` rows over the

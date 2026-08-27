@@ -37,9 +37,19 @@ pub struct AllocEvent {
 }
 
 struct AllocState {
-    prefix: String,
+    include: Vec<String>, // keep classes matching ANY of these FQCN prefixes
+    exclude: Vec<String>, // ...then drop classes matching any of these
     ring: VecDeque<AllocEvent>,
     dropped: u64,
+}
+
+impl AllocState {
+    fn matches(&self, cls: &str) -> bool {
+        if !self.include.is_empty() && !self.include.iter().any(|p| cls.starts_with(p.as_str())) {
+            return false;
+        }
+        !self.exclude.iter().any(|p| cls.starts_with(p.as_str()))
+    }
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -73,11 +83,11 @@ pub unsafe extern "C" fn on_vm_object_alloc(
     };
     let cls = sig_to_readable(&sig);
 
-    // Prefix check before the (comparatively expensive) thread-name lookup.
+    // Package filter before the (comparatively expensive) thread-name lookup.
     {
         let Ok(guard) = STATE.lock() else { return };
         match guard.as_ref() {
-            Some(st) if st.prefix.is_empty() || cls.starts_with(&st.prefix) => {}
+            Some(st) if st.matches(&cls) => {}
             _ => return,
         }
     }
@@ -95,6 +105,38 @@ pub unsafe extern "C" fn on_vm_object_alloc(
                 thread: thread_name,
             });
         }
+    }
+}
+
+/// Read this process's Anonymous RSS + Swap and the device's total RAM,
+/// all in kB: (rss_anon_kb, vm_swap_kb, mem_total_kb). Anon RSS + swap is
+/// the memory-health number that matters for OOM kills — it's what the
+/// process holds that can't be dropped/refetched like file-backed pages.
+fn read_mem_stats() -> Option<(u64, u64, u64)> {
+    fn field_kb(text: &str, key: &str) -> Option<u64> {
+        text.lines()
+            .find(|l| l.starts_with(key))?
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    }
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let rss_anon = field_kb(&status, "RssAnon:")?;
+    let vm_swap = field_kb(&status, "VmSwap:").unwrap_or(0);
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mem_total = field_kb(&meminfo, "MemTotal:")?;
+    Some((rss_anon, vm_swap, mem_total))
+}
+
+/// Send a "MEM <rss_anon_kb> <swap_kb> <mem_total_kb>" status line.
+/// Returns false when the client is gone.
+fn send_mem_line(fd: c_int) -> bool {
+    match read_mem_stats() {
+        Some((anon, swap, total)) => {
+            send_line(fd, &format!("MEM {} {} {}", anon, swap, total))
+        }
+        None => true, // /proc not readable — just skip the status line
     }
 }
 
@@ -132,7 +174,18 @@ pub unsafe fn cmd_alloc_stream(jvmti: Jvmti, fd: c_int, args: &str) {
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(1)
         .max(1);
-    let prefix = parts.next().unwrap_or("").to_string();
+    // Filter spec: comma-separated FQCN prefixes; a leading '-' marks an
+    // exclusion. E.g. "com.example,com.other,-com.example.metrics".
+    let filter_spec = parts.next().unwrap_or("").to_string();
+    let mut include: Vec<String> = Vec::new();
+    let mut exclude: Vec<String> = Vec::new();
+    for token in filter_spec.split(',').filter(|t| !t.is_empty()) {
+        match token.strip_prefix('-') {
+            Some(rest) if !rest.is_empty() => exclude.push(rest.to_string()),
+            Some(_) => {}
+            None => include.push(token.to_string()),
+        }
+    }
 
     if !jvmti
         .get_capabilities()
@@ -154,7 +207,8 @@ pub unsafe fn cmd_alloc_stream(jvmti: Jvmti, fd: c_int, args: &str) {
     SEEN.store(0, Ordering::Relaxed);
     if let Ok(mut guard) = STATE.lock() {
         *guard = Some(AllocState {
-            prefix: prefix.clone(),
+            include,
+            exclude,
             ring: VecDeque::with_capacity(1024),
             dropped: 0,
         });
@@ -173,21 +227,30 @@ pub unsafe fn cmd_alloc_stream(jvmti: Jvmti, fd: c_int, args: &str) {
     send_line(
         fd,
         &format!(
-            "OK streaming sample={} prefix={}",
+            "OK streaming sample={} filter={}",
             sample,
-            if prefix.is_empty() { "(none)" } else { &prefix }
+            if filter_spec.is_empty() {
+                "(none)"
+            } else {
+                &filter_spec
+            }
         ),
     );
     crate::logi(&format!(
-        "ALLOC_STREAM started (sample={}, prefix='{}')",
-        sample, prefix
+        "ALLOC_STREAM started (sample={}, filter='{}')",
+        sample, filter_spec
     ));
 
     // Pump: drain the ring to the socket; between drains, poll the socket
-    // for the ALLOC_STOP line (or EOF on client disconnect).
+    // for the ALLOC_STOP line (or EOF on client disconnect). Roughly once
+    // a second, interleave a MEM status line (anon RSS + swap / total RAM).
     let mut sent: u64 = 0;
     let mut client_gone = false;
-    loop {
+    let mut ticks: u32 = 0;
+    if !send_mem_line(fd) {
+        client_gone = true;
+    }
+    while !client_gone {
         let mut pfd = libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -216,6 +279,10 @@ pub unsafe fn cmd_alloc_stream(jvmti: Jvmti, fd: c_int, args: &str) {
                 client_gone = true;
                 break;
             }
+        }
+        ticks += 1;
+        if ticks % 10 == 0 && !send_mem_line(fd) {
+            client_gone = true;
         }
     }
 

@@ -107,10 +107,15 @@ python3 <skill>/heapstream.py hilt-tree <package> [--prefix com.example] [--top 
     # Live Hilt component → modules → bindings tree.
 
 # Realtime allocation stream — Ctrl-C or --duration ends it with a per-class
-# aggregate. --summary renders a live-updating table instead of raw events.
+# aggregate. --summary renders a live-updating table instead of raw events
+# (a full Textual TUI when `pip install textual` is present; q quits,
+# s cycles the sort; HEAPSTREAM_PLAIN=1 forces the plain renderer).
+# Every mode also reports the app's Anonymous RSS + Swap vs device RAM —
+# the OOM-relevant footprint — sampled in-process ~1/s.
 python3 <skill>/heapstream.py allocs <package> [--prefix com.example]
-    [--sample N] [--duration S] [--summary] [--top N] [--format jsonl]
-    [--sort rate|growth|bytes|count]
+    [--exclude com.noisy.sdk] [--sample N] [--duration S] [--summary]
+    [--top N] [--format jsonl] [--sort rate|growth|bytes|count]
+    # --prefix/--exclude repeat and filter agent-side (package prefixes).
     # --summary sorts by current rate by default; --sort growth surfaces
     # classes allocating ≥2× their own trailing average (▲ = runaway).
 

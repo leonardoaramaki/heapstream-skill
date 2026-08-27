@@ -40,6 +40,7 @@ Requirements:
 import argparse
 import json
 import os
+import threading
 import platform
 import re
 import shutil
@@ -195,8 +196,8 @@ def download_agent(abi: str) -> Optional[Path]:
     target = JVMTI_DIR / "build" / abi / AGENT_SO_NAME
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    print(f"{C.CYAN}Fetching prebuilt agent for {abi}...{C.RESET}")
-    print(f"{C.DIM}  {url}{C.RESET}")
+    print(f"{C.CYAN}Fetching prebuilt agent for {abi}...{C.RESET}", file=sys.stderr)
+    print(f"{C.DIM}  {url}{C.RESET}", file=sys.stderr)
 
     member_suffix = f"/{abi}/{AGENT_SO_NAME}"
     tmp_path: Optional[Path] = None
@@ -316,6 +317,10 @@ class AgentConnection:
         self.port = port
         self._sock: Optional[socket.socket] = None
         self._rbuf = b""
+        # Latest MEM status from an active allocation stream, in kB:
+        # (rss_anon, vm_swap, mem_total). Anon RSS + swap is the app's
+        # OOM-relevant footprint; mem_total is the device's RAM.
+        self.last_mem: Optional[Tuple[int, int, int]] = None
 
     # -- lifecycle --
 
@@ -330,13 +335,13 @@ class AgentConnection:
             so_path = download_agent(abi)
         if so_path is None:
             print(f"{C.YELLOW}Falling back to local NDK build for "
-                  f"{abi}...{C.RESET}")
+                  f"{abi}...{C.RESET}", file=sys.stderr)
             so_path = build_agent(abi)
 
         tmp_path = f"{DEVICE_TMP_DIR}/{AGENT_SO_NAME}"
         dest_path = self._device_agent_path()
 
-        print(f"{C.DIM}Pushing {so_path.name} to device...{C.RESET}")
+        print(f"{C.DIM}Pushing {so_path.name} to device...{C.RESET}", file=sys.stderr)
         adb("push", str(so_path), tmp_path)
         adb("shell", "run-as", self.package,
             "cp", tmp_path, dest_path, check=True)
@@ -357,14 +362,14 @@ class AgentConnection:
             print(f"{C.YELLOW}Warning: device not rooted and app may not be debuggable.")
             print(f"JVMTI attach requires a debuggable app or rooted device.{C.RESET}")
 
-        print(f"{C.DIM}Forwarding tcp:{self.port} -> localabstract:{SOCKET_NAME}{C.RESET}")
+        print(f"{C.DIM}Forwarding tcp:{self.port} -> localabstract:{SOCKET_NAME}{C.RESET}", file=sys.stderr)
         adb("forward", f"tcp:{self.port}", f"localabstract:{SOCKET_NAME}")
 
         # Check if already reachable
         try:
             self.connect(retries=1, delay=0.2)
             if self.ping():
-                print(f"{C.GREEN}Agent already attached (pid {pid}){C.RESET}")
+                print(f"{C.GREEN}Agent already attached (pid {pid}){C.RESET}", file=sys.stderr)
                 self._sock.close()
                 self._sock = None
                 return
@@ -375,7 +380,7 @@ class AgentConnection:
 
         device_path = self.ensure_agent_pushed()
 
-        print(f"{C.CYAN}Attaching agent to {self.package} (pid {pid})...{C.RESET}")
+        print(f"{C.CYAN}Attaching agent to {self.package} (pid {pid})...{C.RESET}", file=sys.stderr)
         try:
             adb("shell", "cmd", "activity", "attach-agent",
                 str(pid), device_path, timeout=10)
@@ -614,8 +619,21 @@ class AgentConnection:
         thread = parts[2] if len(parts) >= 3 else ""
         return AllocEvent(size=size, fqcn=parts[1], thread=thread)
 
-    def alloc_stream_start(self, prefix: Optional[str] = None,
-                           sample: int = 1) -> str:
+    def _maybe_mem_line(self, line: str) -> bool:
+        """Absorb a 'MEM <anon_kb> <swap_kb> <total_kb>' status line into
+        self.last_mem. Returns True if the line was a MEM line."""
+        if not line.startswith("MEM "):
+            return False
+        parts = line.split()
+        if len(parts) >= 4:
+            try:
+                self.last_mem = (int(parts[1]), int(parts[2]), int(parts[3]))
+            except ValueError:
+                pass
+        return True
+
+    def alloc_stream_start(self, prefix=None, sample: int = 1,
+                           exclude=None) -> str:
         """Start the realtime allocation stream.
 
         The agent enables JVMTI VMObjectAlloc events (ART fires these for
@@ -623,12 +641,25 @@ class AgentConnection:
         until alloc_stream_stop(). Expect app slowdown while active — ART
         drops out of its fast-path allocators.
 
-        `sample=N` records every Nth allocation; `prefix` filters by FQCN
-        prefix agent-side. Returns the agent's "OK streaming ..." line.
+        `sample=N` records every Nth allocation. `prefix` (str or list of
+        str) keeps only classes whose FQCN starts with any given package
+        prefix; `exclude` (str or list) then drops matching classes. Both
+        are applied inside the agent, so filtered events never cross the
+        socket. Returns the agent's "OK streaming ..." line.
         """
+        def as_list(v) -> List[str]:
+            if v is None:
+                return []
+            return [v] if isinstance(v, str) else list(v)
+
+        tokens = as_list(prefix) + [f"-{e}" for e in as_list(exclude)]
+        for t in tokens:
+            if "," in t or " " in t:
+                raise ValueError(f"invalid package prefix: {t!r}")
+
         cmd = f"ALLOC_STREAM {max(1, int(sample))}"
-        if prefix:
-            cmd += f" {prefix}"
+        if tokens:
+            cmd += f" {','.join(tokens)}"
         resp = self.send_command(cmd)
         if not resp.startswith("OK"):
             raise RuntimeError(resp)
@@ -656,6 +687,8 @@ class AgentConnection:
                     return
                 if line.startswith("ERR"):
                     raise RuntimeError(line)
+                if self._maybe_mem_line(line):
+                    continue
                 ev = self._parse_alloc_line(line)
                 if ev is not None:
                     yield ev
@@ -678,6 +711,8 @@ class AgentConnection:
             line = self._recv_line()
             if line.startswith("END") or line.startswith("ERR"):
                 return tail, line
+            if self._maybe_mem_line(line):
+                continue
             ev = self._parse_alloc_line(line)
             if ev is not None:
                 tail.append(ev)
@@ -1104,17 +1139,12 @@ def cmd_retainers(args: argparse.Namespace) -> None:
 AllocRates = Dict[str, Tuple[float, Optional[float], bool]]
 
 
-def _alloc_table_lines(agg: Dict[str, List[int]], top: int,
-                       sort: str = "bytes",
-                       rates: Optional[AllocRates] = None) -> List[str]:
-    """Render the per-class aggregate table as a list of lines.
+def _sort_alloc_rows(agg: Dict[str, List[int]], top: int, sort: str,
+                     rates: Optional[AllocRates]) -> List[Tuple[str, List[int]]]:
+    """Order the per-class aggregates for display.
 
     `sort`: bytes | count | rate | growth. rate/growth need `rates` (the
     live view); without it they degrade to count order.
-    `rates` adds Δ/s + trend columns: ▲ marks a class whose rate spiked to
-    ≥2× its own trailing average (or a brand-new class allocating fast).
-    Rates are exponentially smoothed, so the ordering stays stable between
-    refreshes instead of reshuffling on every burst.
     """
     if rates is None and sort in ("rate", "growth"):
         sort = "count"
@@ -1136,7 +1166,40 @@ def _alloc_table_lines(agg: Dict[str, List[int]], top: int,
                     rate, nbytes)
         return (nbytes, count)
 
-    rows = sorted(agg.items(), key=sort_key, reverse=True)[:top]
+    return sorted(agg.items(), key=sort_key, reverse=True)[:top]
+
+
+def _mem_status(mem: Optional[Tuple[int, int, int]],
+                baseline_kb: Optional[int]) -> Optional[Tuple[str, float]]:
+    """Format an agent MEM report as ('anon+swap X / Y (Z%)  Δ+N', fraction).
+
+    `mem` is (rss_anon_kb, vm_swap_kb, mem_total_kb); `baseline_kb` is the
+    anon+swap value at stream start, for the delta.
+    """
+    if mem is None:
+        return None
+    anon, swap, total = mem
+    used_kb = anon + swap
+    frac = used_kb / total if total else 0.0
+    text = (f"anon+swap {fmt_bytes(used_kb * 1024)} / "
+            f"{fmt_bytes(total * 1024)} ({frac * 100:.1f}%)")
+    if baseline_kb is not None:
+        delta = (used_kb - baseline_kb) * 1024
+        text += f"  Δ{'+' if delta >= 0 else ''}{fmt_bytes(delta)}"
+    return text, frac
+
+
+def _alloc_table_lines(agg: Dict[str, List[int]], top: int,
+                       sort: str = "bytes",
+                       rates: Optional[AllocRates] = None) -> List[str]:
+    """Render the per-class aggregate table as a list of lines.
+
+    `rates` adds Δ/s + trend columns: ▲ marks a class whose rate spiked to
+    ≥2× its own trailing average (or a brand-new class allocating fast).
+    Rates are exponentially smoothed, so the ordering stays stable between
+    refreshes instead of reshuffling on every burst.
+    """
+    rows = _sort_alloc_rows(agg, top, sort, rates)
     if not rows:
         return [f"  {C.DIM}(no allocations seen yet){C.RESET}"]
 
@@ -1204,15 +1267,38 @@ def cmd_allocs(args: argparse.Namespace) -> None:
     HOT_STICKY = 4                  # keep ▲ visible this many refreshes
     WARMUP_SNAPS = 2                # no "▲ new" until baselines have formed
     snaps = 0
+    # The Textual UI records events from a pump thread while the UI thread
+    # reads aggregates; this lock covers agg/window/totals.
+    state_lock = threading.Lock()
+    mem_baseline: List[Optional[int]] = [None]   # anon+swap kB at stream start
+
+    def current_mem() -> Optional[Tuple[str, float]]:
+        mem = conn.last_mem
+        if mem is not None and mem_baseline[0] is None:
+            mem_baseline[0] = mem[0] + mem[1]
+        return _mem_status(mem, mem_baseline[0])
+
+    def mem_bar(width: int = 24) -> str:
+        m = current_mem()
+        if m is None:
+            return ""
+        text, frac = m
+        filled = max(0, min(width, int(round(frac * width))))
+        return f"{text}  [{'█' * filled}{'░' * (width - filled)}]"
 
     def record(ev: AllocEvent) -> None:
         nonlocal total_events, total_bytes
-        total_events += 1
-        total_bytes += ev.size
-        entry = agg.setdefault(ev.fqcn, [0, 0])
-        entry[0] += 1
-        entry[1] += ev.size
-        window[ev.fqcn] = window.get(ev.fqcn, 0) + 1
+        with state_lock:
+            total_events += 1
+            total_bytes += ev.size
+            entry = agg.setdefault(ev.fqcn, [0, 0])
+            entry[0] += 1
+            entry[1] += ev.size
+            window[ev.fqcn] = window.get(ev.fqcn, 0) + 1
+
+    def totals_snapshot() -> Tuple[Dict[str, List[int]], int, int]:
+        with state_lock:
+            return {k: v[:] for k, v in agg.items()}, total_events, total_bytes
 
     def snapshot_rates(dt: float) -> AllocRates:
         """Fold the current interval into the smoothed per-class rates and
@@ -1224,8 +1310,11 @@ def cmd_allocs(args: argparse.Namespace) -> None:
         """
         nonlocal snaps
         snaps += 1
+        with state_lock:
+            window_copy = dict(window)
+            window.clear()
         growth_now.clear()
-        for fqcn, wcount in window.items():
+        for fqcn, wcount in window_copy.items():
             rate = wcount / dt
             prev = ema.get(fqcn)
             if prev is None:
@@ -1243,9 +1332,8 @@ def cmd_allocs(args: argparse.Namespace) -> None:
         # Classes silent this interval decay toward zero so a later burst
         # registers as growth again.
         for fqcn in ema:
-            if fqcn not in window:
+            if fqcn not in window_copy:
                 ema[fqcn] *= 0.6
-        window.clear()
 
         rates: AllocRates = {}
         for fqcn, smoothed in ema.items():
@@ -1272,7 +1360,8 @@ def cmd_allocs(args: argparse.Namespace) -> None:
 
     try:
         try:
-            ok = conn.alloc_stream_start(prefix=args.prefix, sample=args.sample)
+            ok = conn.alloc_stream_start(prefix=args.prefix, sample=args.sample,
+                                         exclude=args.exclude)
         except RuntimeError as e:
             print(f"{C.RED}{e}{C.RESET}")
             if "unknown command" in str(e):
@@ -1282,50 +1371,216 @@ def cmd_allocs(args: argparse.Namespace) -> None:
             return
 
         if not jsonl:
-            scope = f" prefix={args.prefix}" if args.prefix else ""
+            scope = ""
+            if args.prefix:
+                scope += f" prefix={','.join(args.prefix)}"
+            if args.exclude:
+                scope += f" exclude={','.join(args.exclude)}"
             rate = f" sample=1/{args.sample}" if args.sample > 1 else ""
             until = f" for {args.duration:g}s" if args.duration else " (Ctrl-C to stop)"
             print(f"{C.CYAN}Streaming allocations{scope}{rate}{until}...{C.RESET}")
             print(f"{C.DIM}{ok}{C.RESET}")
 
-        try:
-            for ev in conn.alloc_events(tick=0.3):
-                if ev is not None:
-                    record(ev)
-                    emit(ev)
-                now = time.monotonic()
-                if live and now - last_draw >= args.interval:
-                    dt = max(now - last_draw, 1e-6)
-                    last_draw = now
+        def run_plain() -> None:
+            nonlocal last_draw, live_first_frame
+            last_note = start          # raw-mode mem ticker timer
+            last_mem_emitted = None    # jsonl mem-change detector
+            try:
+                for ev in conn.alloc_events(tick=0.3):
+                    if ev is not None:
+                        record(ev)
+                        emit(ev)
+                    now = time.monotonic()
+                    if jsonl and conn.last_mem is not None \
+                            and conn.last_mem != last_mem_emitted:
+                        last_mem_emitted = conn.last_mem
+                        current_mem()   # capture the stream-start baseline
+                        anon, swap, total = conn.last_mem
+                        print(json.dumps({"mem": {
+                            "rss_anon_kb": anon, "swap_kb": swap,
+                            "mem_total_kb": total,
+                        }}), flush=True)
+                    if not live and not jsonl \
+                            and now - last_note >= max(args.interval, 2.0):
+                        bar = mem_bar()
+                        if bar:
+                            last_note = now
+                            print(f"{C.DIM}— {bar} —{C.RESET}")
+                    if live and now - last_draw >= args.interval:
+                        dt = max(now - last_draw, 1e-6)
+                        last_draw = now
+                        rates = snapshot_rates(dt)
+                        agg_copy, tot_e, tot_b = totals_snapshot()
+                        elapsed = now - start
+                        frame = [
+                            f"{C.BOLD}allocations — {tot_e} events, "
+                            f"{fmt_bytes(tot_b)}, "
+                            f"{tot_e / elapsed if elapsed > 0 else 0:.0f} ev/s"
+                            f"{C.RESET}  {C.DIM}sort={live_sort}  "
+                            f"▲ = ≥2× own trailing rate{C.RESET}",
+                            mem_bar(),
+                            "",
+                        ] + _alloc_table_lines(agg_copy, args.top,
+                                               sort=live_sort, rates=rates)
+                        if is_tty:
+                            # Repaint in place: home the cursor, rewrite each
+                            # line erasing its tail, clear anything below. One
+                            # buffered write, no full-screen clear — no flicker.
+                            if live_first_frame:
+                                live_first_frame = False
+                                sys.stdout.write("\033[2J\033[?25l")
+                            sys.stdout.write(
+                                "\033[H"
+                                + "".join(line + "\033[K\n" for line in frame)
+                                + "\033[J")
+                            sys.stdout.flush()
+                        else:
+                            print("\n".join(frame) + "\n")
+                    if deadline is not None and now >= deadline:
+                        break
+            except KeyboardInterrupt:
+                pass
+
+        def run_tui() -> bool:
+            """Textual-based live view (used for --summary when the optional
+            `textual` package is installed and stdout is a terminal). Returns
+            False when Textual isn't available so the caller can fall back to
+            the plain ANSI renderer. Set HEAPSTREAM_PLAIN=1 to skip it."""
+            try:
+                from rich.text import Text
+                from textual.app import App
+                from textual.binding import Binding
+                from textual.widgets import DataTable, Footer, Static
+            except ImportError:
+                return False
+
+            sort_modes = ["rate", "growth", "bytes", "count"]
+            stop_pump = threading.Event()
+
+            class AllocTui(App):
+                TITLE = f"heapstream allocs — {args.package}"
+                BINDINGS = [
+                    Binding("q", "quit", "Quit"),
+                    Binding("s", "cycle_sort", "Cycle sort"),
+                ]
+                CSS = """
+                #totals { height: 1; padding: 0 1; }
+                #mem { height: 1; padding: 0 1; }
+                DataTable { height: 1fr; }
+                """
+
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.sort_mode = (live_sort if live_sort in sort_modes
+                                      else "rate")
+                    self._last_tick = time.monotonic()
+
+                def compose(self):
+                    yield Static(id="totals")
+                    yield Static(id="mem")
+                    yield DataTable(id="tbl")
+                    yield Footer()
+
+                def on_mount(self) -> None:
+                    tbl = self.query_one(DataTable)
+                    tbl.cursor_type = "none"
+                    tbl.add_columns("Class", "Count", "Bytes", "Δ/s", "trend")
+                    self.set_interval(args.interval, self.refresh_view)
+                    if deadline is not None:
+                        self.set_timer(max(0.0, deadline - time.monotonic()),
+                                       lambda: self.exit())
+                    self.refresh_view()
+
+                def action_cycle_sort(self) -> None:
+                    i = sort_modes.index(self.sort_mode)
+                    self.sort_mode = sort_modes[(i + 1) % len(sort_modes)]
+
+                def refresh_view(self) -> None:
+                    now = time.monotonic()
+                    dt = max(now - self._last_tick, 1e-6)
+                    self._last_tick = now
                     rates = snapshot_rates(dt)
-                    elapsed = now - start
-                    frame = [
-                        f"{C.BOLD}allocations — {total_events} events, "
-                        f"{fmt_bytes(total_bytes)}, "
-                        f"{total_events / elapsed if elapsed > 0 else 0:.0f} ev/s"
-                        f"{C.RESET}  {C.DIM}sort={live_sort}  "
-                        f"▲ = ≥2× own trailing rate{C.RESET}",
-                        "",
-                    ] + _alloc_table_lines(agg, args.top, sort=live_sort,
-                                           rates=rates)
-                    if is_tty:
-                        # Repaint in place: home the cursor, rewrite each
-                        # line erasing its tail, clear anything below. One
-                        # buffered write, no full-screen clear — no flicker.
-                        if live_first_frame:
-                            live_first_frame = False
-                            sys.stdout.write("\033[2J\033[?25l")
-                        sys.stdout.write(
-                            "\033[H"
-                            + "".join(line + "\033[K\n" for line in frame)
-                            + "\033[J")
-                        sys.stdout.flush()
-                    else:
-                        print("\n".join(frame) + "\n")
-                if deadline is not None and now >= deadline:
-                    break
-        except KeyboardInterrupt:
-            pass
+                    agg_copy, tot_e, tot_b = totals_snapshot()
+                    elapsed = max(now - start, 1e-6)
+
+                    self.query_one("#totals", Static).update(Text.assemble(
+                        ("allocations", "bold"),
+                        f" — {tot_e} events, {fmt_bytes(tot_b)}, "
+                        f"{tot_e / elapsed:.0f} ev/s   ",
+                        (f"sort={self.sort_mode}   ▲ = ≥2× own trailing rate",
+                         "dim"),
+                    ))
+                    m = current_mem()
+                    if m is not None:
+                        text, frac = m
+                        width = 30
+                        filled = max(0, min(width, int(round(frac * width))))
+                        style = ("red" if frac >= 0.5
+                                 else "yellow" if frac >= 0.25 else "green")
+                        self.query_one("#mem", Static).update(Text.assemble(
+                            (text, "bold"), "  ",
+                            ("█" * filled, style),
+                            ("░" * (width - filled), "dim"),
+                        ))
+
+                    tbl = self.query_one(DataTable)
+                    tbl.clear()
+                    rows = _sort_alloc_rows(agg_copy, args.top,
+                                            self.sort_mode, rates)
+                    for fqcn, (count, nbytes) in rows:
+                        rate, growth, hot = rates.get(fqcn, (0.0, None, False))
+                        if hot and growth is None:
+                            trend = Text("▲ new", style="red")
+                        elif hot:
+                            trend = Text(f"▲ ×{growth:.1f}", style="red")
+                        elif growth is not None and growth >= 1.2:
+                            trend = Text(f"↑ ×{growth:.1f}", style="yellow")
+                        elif growth is not None and growth <= 0.8 and rate >= 0.5:
+                            trend = Text("↓", style="dim")
+                        else:
+                            trend = Text("")
+                        tbl.add_row(
+                            Text(fqcn, style="red" if hot else ""),
+                            str(count),
+                            fmt_bytes(nbytes),
+                            f"{rate:.0f}" if rate >= 0.5 else "",
+                            trend,
+                        )
+
+            app = AllocTui()
+
+            def pump() -> None:
+                try:
+                    for ev in conn.alloc_events(tick=0.3):
+                        if ev is not None:
+                            record(ev)
+                        if stop_pump.is_set():
+                            break
+                except (RuntimeError, OSError):
+                    pass
+                # Stream ended on its own — close the UI from this thread.
+                if not stop_pump.is_set():
+                    try:
+                        app.call_from_thread(app.exit)
+                    except Exception:
+                        pass
+
+            worker = threading.Thread(target=pump, daemon=True)
+            worker.start()
+            try:
+                app.run()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                stop_pump.set()
+                worker.join(timeout=5.0)
+            return True
+
+        used_tui = False
+        if live and is_tty and not os.environ.get("HEAPSTREAM_PLAIN"):
+            used_tui = run_tui()
+        if not used_tui:
+            run_plain()
 
         tail, end_line = conn.alloc_stream_stop()
         for ev in tail:
@@ -1349,7 +1604,7 @@ def cmd_allocs(args: argparse.Namespace) -> None:
         seen = int(m.group(1))
 
     if jsonl:
-        print(json.dumps({"summary": {
+        summary_obj = {
             "events": total_events, "bytes": total_bytes,
             "dropped": dropped, "seen": seen,
             "elapsed_sec": round(elapsed, 3),
@@ -1357,7 +1612,14 @@ def cmd_allocs(args: argparse.Namespace) -> None:
                         for k, v in sorted(agg.items(),
                                            key=lambda kv: kv[1][1],
                                            reverse=True)},
-        }}))
+        }
+        if conn.last_mem is not None:
+            anon, swap, total = conn.last_mem
+            summary_obj["mem"] = {
+                "rss_anon_kb": anon, "swap_kb": swap, "mem_total_kb": total,
+                "baseline_anon_swap_kb": mem_baseline[0],
+            }
+        print(json.dumps({"summary": summary_obj}))
         return
 
     print()
@@ -1372,6 +1634,9 @@ def cmd_allocs(args: argparse.Namespace) -> None:
     if hidden:
         summary += f"; {hidden} more classes (use --top)"
     print(f"\n{C.DIM}{summary}{C.RESET}")
+    final_mem = current_mem()
+    if final_mem is not None:
+        print(f"{C.DIM}{final_mem[0]}{C.RESET}")
 
 
 # ──────────────────────────────────────────────────────────────
@@ -1768,9 +2033,15 @@ def main():
     )
     _add_common_args(p_allocs)
     p_allocs.add_argument(
-        "--prefix", type=str, default=None,
-        help="Only stream classes whose FQCN starts with this prefix "
-             "(filtered agent-side; e.g. 'com.example').",
+        "--prefix", type=str, action="append", default=None,
+        help="Only stream classes from this package (FQCN prefix, filtered "
+             "agent-side; e.g. 'com.example'). Repeat to allow several "
+             "packages.",
+    )
+    p_allocs.add_argument(
+        "--exclude", type=str, action="append", default=None,
+        help="Drop classes from this package (FQCN prefix, filtered "
+             "agent-side). Repeat for several; combines with --prefix.",
     )
     p_allocs.add_argument(
         "--sample", type=int, default=1,
@@ -1783,7 +2054,10 @@ def main():
     )
     p_allocs.add_argument(
         "--summary", action="store_true",
-        help="Live-updating per-class table instead of one line per event",
+        help="Live-updating per-class table instead of one line per event. "
+             "Uses a full TUI (memory gauge, q/s keys) when the optional "
+             "'textual' package is installed; set HEAPSTREAM_PLAIN=1 to "
+             "force the plain renderer.",
     )
     p_allocs.add_argument(
         "--interval", type=float, default=1.0,

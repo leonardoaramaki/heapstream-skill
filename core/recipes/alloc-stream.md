@@ -26,7 +26,25 @@ session, but:
 
 The instrumentation is fully removed the moment the stream stops.
 
+## Memory footprint readout
+
+While streaming, the agent samples its own `/proc/self/status` about once a
+second and reports **Anonymous RSS + Swap vs the device's total RAM** — the
+footprint that actually gets an app OOM-killed (file-backed pages can be
+dropped and refetched; anonymous + swapped pages can't). It appears in the
+live view's gauge, as a dim ticker line in raw mode, as `{"mem": …}` records
+in jsonl, and in the final summary with a Δ since stream start:
+
+```
+anon+swap 239.2 MiB / 2.4 GiB (9.7%)  Δ+1.2 MiB
+```
+
 ## CLI
+
+`--summary` uses a full-screen TUI when the optional `textual` package is
+installed (`pip install textual`): totals header, colored memory gauge,
+live table; `q` quits, `s` cycles the sort. Without textual (or with
+`HEAPSTREAM_PLAIN=1`) it falls back to a flicker-free ANSI table.
 
 ```bash
 # Everything, live, one line per allocation; Ctrl-C for the aggregate table
@@ -34,6 +52,11 @@ python3 <skill>/heapstream.py allocs <pkg>
 
 # Only your classes, for exactly 10 seconds
 python3 <skill>/heapstream.py allocs <pkg> --prefix com.example --duration 10
+
+# Several packages, minus a noisy SDK — both filtered inside the agent,
+# so excluded events never cross the socket. Flags repeat.
+python3 <skill>/heapstream.py allocs <pkg> \
+    --prefix com.example --prefix com.example2 --exclude io.noisy.sdk
 
 # htop-style live per-class table, refreshed every second.
 # Sorted by current allocations/sec by default, so what's hot *now* is on
@@ -106,12 +129,15 @@ Notes:
 ## Wire protocol (agent side)
 
 ```
-ALLOC_STREAM <sample> [prefix]
-  -> OK streaming sample=<n> prefix=<p|(none)>
-  -> <size>\t<fqcn>\t<thread>      (repeated)
-  <- ALLOC_STOP                     (client, any time)
+ALLOC_STREAM <sample> [filter]
+  -> OK streaming sample=<n> filter=<spec|(none)>
+  -> <size>\t<fqcn>\t<thread>              (repeated)
+  -> MEM <anon_rss_kb> <swap_kb> <total_kb> (~1/s, interleaved)
+  <- ALLOC_STOP                             (client, any time)
   -> END <sent> dropped=<n> seen=<n>
 ```
 
-`seen` counts every allocation observed while streaming (before sampling and
-prefix filtering); `dropped` counts events lost to ring-buffer overflow.
+`filter` is a comma-separated list of FQCN prefixes; a token starting with
+`-` is an exclusion (e.g. `com.example,-com.example.metrics`). `seen` counts
+every allocation observed while streaming (before sampling and filtering);
+`dropped` counts events lost to ring-buffer overflow.

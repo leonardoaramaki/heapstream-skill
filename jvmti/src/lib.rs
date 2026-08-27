@@ -13,10 +13,14 @@
 //!   CLASS_OF <tag>              -> OK <fqcn>
 //!   RETAINERS <tag> [limit]     -> retainer rows (one heap walk), END
 //!   STATICS <tag>               -> static-field rows of the tag's class, END
-//!   ALLOC_STREAM <sample> [prefix]
+//!   ALLOC_STREAM <sample> [filter]
 //!                               -> OK, then one row per sampled allocation
-//!                                  (<size>\t<fqcn>\t<thread>) until the
-//!                                  client sends ALLOC_STOP; then END
+//!                                  (<size>\t<fqcn>\t<thread>) plus a
+//!                                  "MEM <anon_rss_kb> <swap_kb> <total_kb>"
+//!                                  status line ~1/s, until the client
+//!                                  sends ALLOC_STOP; then END.
+//!                                  filter = comma-separated FQCN prefixes,
+//!                                  "-" prefix marks an exclusion.
 //!   QUIT                        -> BYE
 //!
 //! Multi-line responses are terminated by a line containing just "END".
