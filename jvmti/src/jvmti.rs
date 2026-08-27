@@ -88,6 +88,12 @@ impl jvmtiCapabilities {
 // ------------------------------------------------------------------
 
 #[repr(C)]
+pub struct jvmtiFrameInfo {
+    pub method: jmethodID,
+    pub location: jlong, // jlocation
+}
+
+#[repr(C)]
 pub struct jvmtiThreadInfo {
     pub name: *mut c_char,
     pub priority: jint,
@@ -342,7 +348,12 @@ pub struct JvmtiInterface {
         signature_ptr: *mut *mut c_char,
         generic_ptr: *mut *mut c_char,
     ) -> jvmtiError,
-    /*  65 */ pub GetMethodDeclaringClass: *mut c_void,
+    /*  65 : Get Method Declaring Class */
+    pub GetMethodDeclaringClass: unsafe extern "C" fn(
+        env: JvmtiEnvPtr,
+        method: jmethodID,
+        declaring_class_ptr: *mut jclass,
+    ) -> jvmtiError,
     /*  66 : Get Method Modifiers */
     pub GetMethodModifiers: unsafe extern "C" fn(
         env: JvmtiEnvPtr,
@@ -395,7 +406,15 @@ pub struct JvmtiInterface {
     /* 101 */ pub GetThreadListStackTraces: *mut c_void,
     /* 102 */ pub GetThreadLocalStorage: *mut c_void,
     /* 103 */ pub SetThreadLocalStorage: *mut c_void,
-    /* 104 */ pub GetStackTrace: *mut c_void,
+    /* 104 : Get Stack Trace */
+    pub GetStackTrace: unsafe extern "C" fn(
+        env: JvmtiEnvPtr,
+        thread: jthread,
+        start_depth: jint,
+        max_frame_count: jint,
+        frame_buffer: *mut jvmtiFrameInfo,
+        count_ptr: *mut jint,
+    ) -> jvmtiError,
     /* 105 */ pub reserved105: *mut c_void,
     /* 106 : Get Tag */
     pub GetTag:
@@ -653,6 +672,35 @@ impl Jvmti {
         let mut m: jint = 0;
         (self.tbl().GetMethodModifiers)(self.0, method, &mut m);
         m
+    }
+
+    /// Call stack of `thread` as method IDs, outermost-callee first.
+    pub unsafe fn get_stack_trace(&self, thread: jthread, max_frames: usize) -> Vec<jmethodID> {
+        let mut frames: Vec<jvmtiFrameInfo> = Vec::with_capacity(max_frames);
+        let mut count: jint = 0;
+        let err = (self.tbl().GetStackTrace)(
+            self.0,
+            thread,
+            0,
+            max_frames as jint,
+            frames.as_mut_ptr(),
+            &mut count,
+        );
+        if err != JVMTI_ERROR_NONE || count < 0 {
+            return Vec::new();
+        }
+        frames.set_len(count as usize);
+        frames.iter().map(|f| f.method).collect()
+    }
+
+    /// Declaring class of a method (a JNI local ref the caller must delete).
+    pub unsafe fn get_method_declaring_class(&self, method: jmethodID) -> Option<jclass> {
+        let mut klass: jclass = std::ptr::null_mut();
+        let err = (self.tbl().GetMethodDeclaringClass)(self.0, method, &mut klass);
+        if err != JVMTI_ERROR_NONE || klass.is_null() {
+            return None;
+        }
+        Some(klass)
     }
 
     pub unsafe fn get_thread_name(&self, jni: *mut JNIEnv, thread: jthread) -> Option<String> {

@@ -115,6 +115,10 @@ python3 <skill>/heapstream.py hilt-tree <package> [--prefix com.example] [--top 
 python3 <skill>/heapstream.py allocs <package> [--prefix com.example]
     [--exclude com.noisy.sdk] [--sample N] [--duration S] [--summary]
     [--top N] [--format jsonl] [--sort rate|growth|bytes|count]
+    [--stacks [DEPTH]]
+    # --stacks captures the allocating call stack per event and reports
+    # "Top allocation sites" — answers "where do these objects come from".
+    # Pair with a narrow --prefix (it's costly per event).
     # --prefix/--exclude repeat and filter agent-side (package prefixes).
     # --summary sorts by current rate by default; --sort growth surfaces
     # classes allocating ≥2× their own trailing average (▲ = runaway).

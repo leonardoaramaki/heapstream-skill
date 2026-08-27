@@ -287,6 +287,7 @@ class AllocEvent:
     size: int      # object size in bytes
     fqcn: str      # class being allocated
     thread: str    # allocating thread's name
+    stack: List[str] = field(default_factory=list)  # allocation site, callee-first
 
 
 @dataclass
@@ -617,7 +618,8 @@ class AgentConnection:
         except ValueError:
             return None
         thread = parts[2] if len(parts) >= 3 else ""
-        return AllocEvent(size=size, fqcn=parts[1], thread=thread)
+        stack = parts[3].split(";") if len(parts) >= 4 and parts[3] else []
+        return AllocEvent(size=size, fqcn=parts[1], thread=thread, stack=stack)
 
     def _maybe_mem_line(self, line: str) -> bool:
         """Absorb a 'MEM <anon_kb> <swap_kb> <total_kb>' status line into
@@ -633,7 +635,7 @@ class AgentConnection:
         return True
 
     def alloc_stream_start(self, prefix=None, sample: int = 1,
-                           exclude=None) -> str:
+                           exclude=None, stacks: int = 0) -> str:
         """Start the realtime allocation stream.
 
         The agent enables JVMTI VMObjectAlloc events (ART fires these for
@@ -645,7 +647,9 @@ class AgentConnection:
         str) keeps only classes whose FQCN starts with any given package
         prefix; `exclude` (str or list) then drops matching classes. Both
         are applied inside the agent, so filtered events never cross the
-        socket. Returns the agent's "OK streaming ..." line.
+        socket. `stacks=N` captures the allocating call stack (up to N
+        frames, callee-first) for every emitted event — expensive, so pair
+        it with a narrow prefix. Returns the agent's "OK streaming ..." line.
         """
         def as_list(v) -> List[str]:
             if v is None:
@@ -660,6 +664,10 @@ class AgentConnection:
         cmd = f"ALLOC_STREAM {max(1, int(sample))}"
         if tokens:
             cmd += f" {','.join(tokens)}"
+        elif stacks:
+            cmd += " -"   # placeholder filter so depth lands in slot 3
+        if stacks:
+            cmd += f" {int(stacks)}"
         resp = self.send_command(cmd)
         if not resp.startswith("OK"):
             raise RuntimeError(resp)
@@ -1242,6 +1250,23 @@ def _print_alloc_table(agg: Dict[str, List[int]], top: int,
         print(line)
 
 
+# (fqcn, stack_frames) -> [count, bytes]
+AllocSites = Dict[Tuple[str, Tuple[str, ...]], List[int]]
+
+
+def _print_alloc_sites(sites: AllocSites, top: int,
+                       max_frames: int = 10) -> None:
+    """Unique allocation call stacks, heaviest (by bytes) first."""
+    rows = sorted(sites.items(), key=lambda kv: kv[1][1], reverse=True)[:top]
+    for i, ((fqcn, stack), (count, nbytes)) in enumerate(rows, 1):
+        print(f"\n  {C.BOLD}#{i}  {count}× {fqcn}"
+              f"  {C.RESET}{C.YELLOW}{fmt_bytes(nbytes)}{C.RESET}")
+        for frame in stack[:max_frames]:
+            print(f"      {C.DIM}at{C.RESET} {frame}")
+        if len(stack) > max_frames:
+            print(f"      {C.DIM}… +{len(stack) - max_frames} frames{C.RESET}")
+
+
 def cmd_allocs(args: argparse.Namespace) -> None:
     conn = _connect_or_die(args)
     agg: Dict[str, List[int]] = {}   # fqcn -> [count, bytes]
@@ -1290,6 +1315,8 @@ def cmd_allocs(args: argparse.Namespace) -> None:
         filled = max(0, min(width, int(round(frac * width))))
         return f"{text}  [{'█' * filled}{'░' * (width - filled)}]"
 
+    site_agg: AllocSites = {}       # unique allocation stacks (--stacks)
+
     def record(ev: AllocEvent) -> None:
         nonlocal total_events, total_bytes
         with state_lock:
@@ -1299,6 +1326,10 @@ def cmd_allocs(args: argparse.Namespace) -> None:
             entry[0] += 1
             entry[1] += ev.size
             window[ev.fqcn] = window.get(ev.fqcn, 0) + 1
+            if ev.stack:
+                site = site_agg.setdefault((ev.fqcn, tuple(ev.stack)), [0, 0])
+                site[0] += 1
+                site[1] += ev.size
 
     def totals_snapshot() -> Tuple[Dict[str, List[int]], int, int]:
         with state_lock:
@@ -1356,8 +1387,10 @@ def cmd_allocs(args: argparse.Namespace) -> None:
 
     def emit(ev: AllocEvent) -> None:
         if jsonl:
-            print(json.dumps({"size": ev.size, "class": ev.fqcn,
-                              "thread": ev.thread}), flush=True)
+            obj = {"size": ev.size, "class": ev.fqcn, "thread": ev.thread}
+            if ev.stack:
+                obj["stack"] = ev.stack
+            print(json.dumps(obj), flush=True)
         elif not live:
             thr = f"  {C.DIM}[{ev.thread}]{C.RESET}" if ev.thread else ""
             print(f"  {fmt_bytes(ev.size):>10}  {ev.fqcn}{thr}")
@@ -1365,7 +1398,8 @@ def cmd_allocs(args: argparse.Namespace) -> None:
     try:
         try:
             ok = conn.alloc_stream_start(prefix=args.prefix, sample=args.sample,
-                                         exclude=args.exclude)
+                                         exclude=args.exclude,
+                                         stacks=args.stacks)
         except RuntimeError as e:
             print(f"{C.RED}{e}{C.RESET}")
             if "unknown command" in str(e):
@@ -1651,6 +1685,9 @@ def cmd_allocs(args: argparse.Namespace) -> None:
         print(f"\n{C.BOLD}Most memory allocated during the stream "
               f"(Δ/s and ▲ = activity at time of death):{C.RESET}")
         _print_alloc_table(agg, args.top, sort="bytes", rates=final_rates)
+        if site_agg:
+            print(f"\n{C.BOLD}Top allocation sites before death:{C.RESET}")
+            _print_alloc_sites(site_agg, min(args.top, 10))
         print(f"\n{C.DIM}{total_events} allocations / {fmt_bytes(total_bytes)}"
               f" recorded in {elapsed:.1f}s before the stream died"
               + (f", sampled 1/{args.sample}" if args.sample > 1 else "")
@@ -1676,11 +1713,22 @@ def cmd_allocs(args: argparse.Namespace) -> None:
         if stream_died[0] is not None:
             summary_obj["stream_died"] = stream_died[0]
             summary_obj["process_alive"] = get_pid(args.package) is not None
+        if site_agg:
+            summary_obj["sites"] = [
+                {"class": fqcn, "count": v[0], "bytes": v[1],
+                 "stack": list(stack)}
+                for (fqcn, stack), v in sorted(site_agg.items(),
+                                               key=lambda kv: kv[1][1],
+                                               reverse=True)[:args.top]
+            ]
         print(json.dumps({"summary": summary_obj}))
         return
 
     print()
     _print_alloc_table(agg, args.top, sort=final_sort)
+    if site_agg:
+        print(f"\n{C.BOLD}Top allocation sites:{C.RESET}")
+        _print_alloc_sites(site_agg, min(args.top, 10))
     hidden = len(agg) - min(len(agg), args.top)
     summary = (f"{total_events} allocations / {fmt_bytes(total_bytes)} "
                f"in {elapsed:.1f}s ({total_events / elapsed if elapsed > 0 else 0:.0f} ev/s)")
@@ -2123,6 +2171,13 @@ def main():
     p_allocs.add_argument(
         "--top", type=int, default=25,
         help="Rows in the aggregate table (default: 25)",
+    )
+    p_allocs.add_argument(
+        "--stacks", nargs="?", const=12, type=int, default=0, metavar="DEPTH",
+        help="Capture the allocating call stack (up to DEPTH frames, "
+             "default 12) for every streamed event and report the top "
+             "allocation sites — answers 'where do these objects come "
+             "from'. Expensive per event: pair with a narrow --prefix.",
     )
     p_allocs.add_argument(
         "--sort", choices=["rate", "growth", "bytes", "count"], default=None,

@@ -81,6 +81,13 @@ python3 <skill>/heapstream.py allocs <pkg> --sample 50
 
 # Machine-readable: one JSON object per event + final summary object
 python3 <skill>/heapstream.py allocs <pkg> --format jsonl --duration 5
+
+# "Where do these objects come from?" — capture the allocating call stack
+# (up to N frames, default 12) for every streamed event. The final report
+# aggregates identical stacks into a "Top allocation sites" ranking.
+# Costly per event: always pair with a narrow --prefix.
+python3 <skill>/heapstream.py allocs <pkg> \
+    --prefix com.example.SuspectClass --stacks 16 --duration 20
 ```
 
 Every mode ends with a per-class aggregate (count + bytes, sorted by bytes)
@@ -112,6 +119,7 @@ post-mortem.
 |----------|---------|
 | "What allocates while I scroll this list?" | `allocs <pkg> --duration 10 --summary` — start it, scroll, read the table. |
 | "Which class's count is climbing too fast?" | `allocs <pkg> --summary --sort growth` — each class is compared to its *own* trailing rate (EMA), so steady churn sinks and accelerating classes float up with a red ▲. |
+| "Where do all these `Foo` objects come from?" | `allocs <pkg> --prefix com.example.Foo --stacks --duration 20` while driving the flow — the report ranks unique allocation call stacks by bytes, pointing at the exact code path. Frames resolve through a per-method cache, so steady-state cost is one GetStackTrace per event. |
 | "Is *my* code allocating in the render loop?" | `allocs <pkg> --prefix com.example --duration 10` |
 | "Which thread is allocation-heavy?" | default line mode — every line ends with `[thread-name]`. |
 | "Rough allocation rate of this screen?" | `--sample 100 --duration 10`; multiply the `seen` count out. |
@@ -149,9 +157,9 @@ Notes:
 ## Wire protocol (agent side)
 
 ```
-ALLOC_STREAM <sample> [filter]
-  -> OK streaming sample=<n> filter=<spec|(none)>
-  -> <size>\t<fqcn>\t<thread>              (repeated)
+ALLOC_STREAM <sample> [filter] [stack_depth]
+  -> OK streaming sample=<n> filter=<spec|(none)> stacks=<d>
+  -> <size>\t<fqcn>\t<thread>[\t<frame;frame;…>]   (repeated)
   -> MEM <anon_rss_kb> <swap_kb> <total_kb> (~1/s, interleaved)
   <- ALLOC_STOP                             (client, any time)
   -> END <sent> dropped=<n> seen=<n>
