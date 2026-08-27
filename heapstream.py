@@ -1100,18 +1100,73 @@ def cmd_retainers(args: argparse.Namespace) -> None:
 # Realtime allocation stream CLI
 # ──────────────────────────────────────────────────────────────
 
-def _print_alloc_table(agg: Dict[str, List[int]], top: int) -> None:
-    """Per-class aggregate table, sorted by total bytes."""
-    rows = sorted(agg.items(), key=lambda kv: kv[1][1], reverse=True)[:top]
+# fqcn -> (rate_per_sec, growth_vs_trailing_avg_or_None, is_hot)
+AllocRates = Dict[str, Tuple[float, Optional[float], bool]]
+
+
+def _print_alloc_table(agg: Dict[str, List[int]], top: int,
+                       sort: str = "bytes",
+                       rates: Optional[AllocRates] = None) -> None:
+    """Per-class aggregate table.
+
+    `sort`: bytes | count | rate | growth. rate/growth need `rates` (the
+    live view); without it they degrade to count order.
+    `rates` adds Δ/s + trend columns: ▲ marks a class whose current rate is
+    ≥2× its own trailing average (or a brand-new class allocating fast).
+    """
+    if rates is None and sort in ("rate", "growth"):
+        sort = "count"
+
+    def sort_key(kv):
+        fqcn, (count, nbytes) = kv
+        if sort == "count":
+            return (count, nbytes)
+        if sort == "rate":
+            r = rates.get(fqcn)
+            return (r[0] if r else 0.0, nbytes)
+        if sort == "growth":
+            r = rates.get(fqcn)
+            if not r:
+                return (0.0, 0.0, nbytes)
+            rate, growth, hot = r
+            # hot-new classes (growth None) rank above any finite ratio
+            return (float("inf") if hot and growth is None else (growth or 0.0),
+                    rate, nbytes)
+        return (nbytes, count)
+
+    rows = sorted(agg.items(), key=sort_key, reverse=True)[:top]
     if not rows:
         print(f"  {C.DIM}(no allocations seen yet){C.RESET}")
         return
+
     fqcn_w = min(64, max(len(k) for k, _ in rows))
-    print(f"{C.BOLD}{'Class':<{fqcn_w}}  {'Count':>10}  {'Bytes':>12}{C.RESET}")
-    print("─" * fqcn_w + "  " + "─" * 10 + "  " + "─" * 12)
+    header = f"{'Class':<{fqcn_w}}  {'Count':>10}  {'Bytes':>12}"
+    if rates is not None:
+        header += f"  {'Δ/s':>8}  trend"
+    print(f"{C.BOLD}{header}{C.RESET}")
+    print("─" * fqcn_w + "  " + "─" * 10 + "  " + "─" * 12
+          + ("  " + "─" * 8 + "  " + "─" * 8 if rates is not None else ""))
+
     for fqcn, (count, nbytes) in rows:
         name = fqcn if len(fqcn) <= fqcn_w else "…" + fqcn[-(fqcn_w - 1):]
-        print(f"{name:<{fqcn_w}}  {count:>10}  {fmt_bytes(nbytes):>12}")
+        line = f"{name:<{fqcn_w}}  {count:>10}  {fmt_bytes(nbytes):>12}"
+        if rates is not None:
+            rate, growth, hot = rates.get(fqcn, (0.0, None, False))
+            rate_s = f"{rate:.0f}" if rate else ""
+            if hot and growth is None:
+                trend = f"{C.RED}▲ new{C.RESET}"
+                line = f"{C.RED}{name}{C.RESET}" + line[len(name):]
+            elif hot:
+                trend = f"{C.RED}▲ ×{growth:.1f}{C.RESET}"
+                line = f"{C.RED}{name}{C.RESET}" + line[len(name):]
+            elif growth is not None and growth >= 1.2:
+                trend = f"{C.YELLOW}↑ ×{growth:.1f}{C.RESET}"
+            elif growth is not None and growth <= 0.8 and rate > 0:
+                trend = f"{C.DIM}↓{C.RESET}"
+            else:
+                trend = ""
+            line += f"  {rate_s:>8}  {trend}"
+        print(line)
 
 
 def cmd_allocs(args: argparse.Namespace) -> None:
@@ -1125,7 +1180,14 @@ def cmd_allocs(args: argparse.Namespace) -> None:
     jsonl = args.format == "jsonl"
     live = args.summary and not jsonl
     is_tty = sys.stdout.isatty()
-    last_draw = 0.0
+    last_draw = start
+    # Live view defaults to rate so what's allocating *now* floats to the
+    # top; the final cumulative table defaults to bytes.
+    live_sort = args.sort or "rate"
+    final_sort = args.sort or "bytes"
+    window: Dict[str, int] = {}     # per-interval count, reset each redraw
+    ema: Dict[str, float] = {}      # trailing per-class rate (events/sec)
+    HOT_MIN_EVENTS = 10             # ignore tiny blips when flagging ▲
 
     def record(ev: AllocEvent) -> None:
         nonlocal total_events, total_bytes
@@ -1134,6 +1196,32 @@ def cmd_allocs(args: argparse.Namespace) -> None:
         entry = agg.setdefault(ev.fqcn, [0, 0])
         entry[0] += 1
         entry[1] += ev.size
+        window[ev.fqcn] = window.get(ev.fqcn, 0) + 1
+
+    def snapshot_rates(dt: float) -> AllocRates:
+        """Fold the current interval into per-class rates + growth flags,
+        then advance the trailing averages and reset the window."""
+        rates: AllocRates = {}
+        for fqcn, wcount in window.items():
+            rate = wcount / dt
+            prev = ema.get(fqcn)
+            if prev is None:
+                # First sighting: no baseline yet — hot if it burst in fast.
+                growth = None
+                hot = wcount >= HOT_MIN_EVENTS
+                ema[fqcn] = rate
+            else:
+                growth = rate / max(prev, 0.5)
+                hot = wcount >= HOT_MIN_EVENTS and growth >= 2.0
+                ema[fqcn] = 0.6 * prev + 0.4 * rate
+            rates[fqcn] = (rate, growth, hot)
+        # Classes silent this interval decay toward zero so a later burst
+        # registers as growth again.
+        for fqcn in ema:
+            if fqcn not in window:
+                ema[fqcn] *= 0.6
+        window.clear()
+        return rates
 
     def emit(ev: AllocEvent) -> None:
         if jsonl:
@@ -1168,15 +1256,19 @@ def cmd_allocs(args: argparse.Namespace) -> None:
                     emit(ev)
                 now = time.monotonic()
                 if live and now - last_draw >= args.interval:
+                    dt = max(now - last_draw, 1e-6)
                     last_draw = now
+                    rates = snapshot_rates(dt)
                     if is_tty:
                         sys.stdout.write("\033[H\033[2J")
                     elapsed = now - start
                     print(f"{C.BOLD}allocations — {total_events} events, "
                           f"{fmt_bytes(total_bytes)}, "
                           f"{total_events / elapsed if elapsed > 0 else 0:.0f} ev/s"
-                          f"{C.RESET}\n")
-                    _print_alloc_table(agg, args.top)
+                          f"{C.RESET}  {C.DIM}sort={live_sort}  "
+                          f"▲ = ≥2× own trailing rate{C.RESET}\n")
+                    _print_alloc_table(agg, args.top, sort=live_sort,
+                                       rates=rates)
                 if deadline is not None and now >= deadline:
                     break
         except KeyboardInterrupt:
@@ -1213,7 +1305,7 @@ def cmd_allocs(args: argparse.Namespace) -> None:
         return
 
     print()
-    _print_alloc_table(agg, args.top)
+    _print_alloc_table(agg, args.top, sort=final_sort)
     hidden = len(agg) - min(len(agg), args.top)
     summary = (f"{total_events} allocations / {fmt_bytes(total_bytes)} "
                f"in {elapsed:.1f}s ({total_events / elapsed if elapsed > 0 else 0:.0f} ev/s)")
@@ -1644,6 +1736,13 @@ def main():
     p_allocs.add_argument(
         "--top", type=int, default=25,
         help="Rows in the aggregate table (default: 25)",
+    )
+    p_allocs.add_argument(
+        "--sort", choices=["rate", "growth", "bytes", "count"], default=None,
+        help="Table order. rate: current allocations/sec (default for "
+             "--summary). growth: classes accelerating vs their own trailing "
+             "rate — spots runaway allocation. bytes (default for the final "
+             "table) / count: cumulative totals.",
     )
     p_allocs.add_argument(
         "--format", choices=["text", "jsonl"], default="text",

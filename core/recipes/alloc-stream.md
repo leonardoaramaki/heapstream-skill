@@ -35,8 +35,14 @@ python3 <skill>/heapstream.py allocs <pkg>
 # Only your classes, for exactly 10 seconds
 python3 <skill>/heapstream.py allocs <pkg> --prefix com.example --duration 10
 
-# htop-style live per-class table, refreshed every second
+# htop-style live per-class table, refreshed every second.
+# Sorted by current allocations/sec by default, so what's hot *now* is on
+# top regardless of cumulative totals.
 python3 <skill>/heapstream.py allocs <pkg> --summary --interval 1 --top 30
+
+# Spot runaway growth: rank by acceleration against each class's own
+# trailing average. ▲ ×3.2 (red) = sustained ≥2× spike; ↑/↓ = mild trend.
+python3 <skill>/heapstream.py allocs <pkg> --summary --sort growth
 
 # Heavy screen: sample 1 in 50 allocations
 python3 <skill>/heapstream.py allocs <pkg> --sample 50
@@ -53,6 +59,7 @@ and totals including the agent's `dropped` and `seen` counters.
 | Question | Command |
 |----------|---------|
 | "What allocates while I scroll this list?" | `allocs <pkg> --duration 10 --summary` — start it, scroll, read the table. |
+| "Which class's count is climbing too fast?" | `allocs <pkg> --summary --sort growth` — each class is compared to its *own* trailing rate (EMA), so steady churn sinks and accelerating classes float up with a red ▲. |
 | "Is *my* code allocating in the render loop?" | `allocs <pkg> --prefix com.example --duration 10` |
 | "Which thread is allocation-heavy?" | default line mode — every line ends with `[thread-name]`. |
 | "Rough allocation rate of this screen?" | `--sample 100 --duration 10`; multiply the `seen` count out. |

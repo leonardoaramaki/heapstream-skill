@@ -110,6 +110,9 @@ python3 <skill>/heapstream.py hilt-tree <package> [--prefix com.example] [--top 
 # aggregate. --summary renders a live-updating table instead of raw events.
 python3 <skill>/heapstream.py allocs <package> [--prefix com.example]
     [--sample N] [--duration S] [--summary] [--top N] [--format jsonl]
+    [--sort rate|growth|bytes|count]
+    # --summary sorts by current rate by default; --sort growth surfaces
+    # classes allocating ≥2× their own trailing average (▲ = runaway).
 
 # Snapshot diffs — capture two points, see what grew between them.
 python3 <skill>/heapstream.py snapshot save <package> <name> [--prefix com.example]
