@@ -118,6 +118,9 @@ python3 <skill>/heapstream.py allocs <package> [--prefix com.example]
     # --prefix/--exclude repeat and filter agent-side (package prefixes).
     # --summary sorts by current rate by default; --sort growth surfaces
     # classes allocating ≥2× their own trailing average (▲ = runaway).
+    # If the app crashes/quits mid-stream, a post-mortem prints instead:
+    # last memory report before death (flags likely OOM kills) + the
+    # classes that allocated the most within the filter, with at-death Δ/s.
 
 # Snapshot diffs — capture two points, see what grew between them.
 python3 <skill>/heapstream.py snapshot save <package> <name> [--prefix com.example]

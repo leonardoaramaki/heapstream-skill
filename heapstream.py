@@ -1271,6 +1271,10 @@ def cmd_allocs(args: argparse.Namespace) -> None:
     # reads aggregates; this lock covers agg/window/totals.
     state_lock = threading.Lock()
     mem_baseline: List[Optional[int]] = [None]   # anon+swap kB at stream start
+    # Set when the agent connection dies mid-stream (app crashed / was
+    # killed / quit) — triggers the post-mortem summary instead of the
+    # normal END accounting.
+    stream_died: List[Optional[str]] = [None]
 
     def current_mem() -> Optional[Tuple[str, float]]:
         mem = conn.last_mem
@@ -1440,6 +1444,8 @@ def cmd_allocs(args: argparse.Namespace) -> None:
                         break
             except KeyboardInterrupt:
                 pass
+            except (RuntimeError, OSError) as e:
+                stream_died[0] = str(e) or type(e).__name__
 
         def run_tui() -> bool:
             """Textual-based live view (used for --summary when the optional
@@ -1524,6 +1530,11 @@ def cmd_allocs(args: argparse.Namespace) -> None:
                         ))
 
                     tbl = self.query_one(DataTable)
+                    # clear() resets the scroll position; capture it and
+                    # restore after repopulating (after the next layout pass,
+                    # so the new virtual size is in place) — the user's
+                    # scroll position survives content refreshes.
+                    saved_offset = tbl.scroll_offset
                     tbl.clear()
                     rows = _sort_alloc_rows(agg_copy, args.top,
                                             self.sort_mode, rates)
@@ -1546,6 +1557,10 @@ def cmd_allocs(args: argparse.Namespace) -> None:
                             f"{rate:.0f}" if rate >= 0.5 else "",
                             trend,
                         )
+                    if saved_offset.y or saved_offset.x:
+                        self.call_after_refresh(
+                            tbl.scroll_to, saved_offset.x, saved_offset.y,
+                            animate=False, force=True)
 
             app = AllocTui()
 
@@ -1556,8 +1571,8 @@ def cmd_allocs(args: argparse.Namespace) -> None:
                             record(ev)
                         if stop_pump.is_set():
                             break
-                except (RuntimeError, OSError):
-                    pass
+                except (RuntimeError, OSError) as e:
+                    stream_died[0] = str(e) or type(e).__name__
                 # Stream ended on its own — close the UI from this thread.
                 if not stop_pump.is_set():
                     try:
@@ -1582,10 +1597,15 @@ def cmd_allocs(args: argparse.Namespace) -> None:
         if not used_tui:
             run_plain()
 
-        tail, end_line = conn.alloc_stream_stop()
-        for ev in tail:
-            record(ev)
-            emit(ev)
+        if stream_died[0] is None:
+            try:
+                tail, end_line = conn.alloc_stream_stop()
+                for ev in tail:
+                    record(ev)
+                    emit(ev)
+            except (RuntimeError, OSError) as e:
+                # Died between the stream loop ending and the STOP handshake.
+                stream_died[0] = str(e) or type(e).__name__
     finally:
         if live and is_tty and not live_first_frame:
             sys.stdout.write("\033[?25h\n")   # restore the cursor
@@ -1603,6 +1623,40 @@ def cmd_allocs(args: argparse.Namespace) -> None:
     if m:
         seen = int(m.group(1))
 
+    if stream_died[0] is not None and not jsonl:
+        # Post-mortem: the app crashed, was killed, or quit mid-stream.
+        # Everything recorded is scoped to the active --prefix/--exclude
+        # filters, so this table answers "what grew the most (and how much
+        # memory did it take) before the app died".
+        pid_now = get_pid(args.package)
+        final_rates = snapshot_rates(max(time.monotonic() - last_draw, 1e-6))
+        print(f"\n{C.RED}{C.BOLD}⚠ allocation stream ended unexpectedly"
+              f"{C.RESET} {C.DIM}({stream_died[0]}){C.RESET}")
+        if pid_now is None:
+            print(f"{C.RED}The app process is gone — it crashed or was "
+                  f"killed mid-stream.{C.RESET}")
+        else:
+            print(f"{C.YELLOW}The app process is still running "
+                  f"(pid {pid_now}) — the agent connection dropped; the app "
+                  f"may have restarted.{C.RESET}")
+        last_mem = _mem_status(conn.last_mem, mem_baseline[0])
+        if last_mem is not None:
+            text, frac = last_mem
+            verdict = ""
+            if pid_now is None and frac >= 0.5:
+                verdict = (f"  {C.RED}← high anonymous footprint; "
+                           f"OOM kill is the likely cause{C.RESET}")
+            print(f"{C.BOLD}Last memory report: {text}{C.RESET}{verdict}")
+
+        print(f"\n{C.BOLD}Most memory allocated during the stream "
+              f"(Δ/s and ▲ = activity at time of death):{C.RESET}")
+        _print_alloc_table(agg, args.top, sort="bytes", rates=final_rates)
+        print(f"\n{C.DIM}{total_events} allocations / {fmt_bytes(total_bytes)}"
+              f" recorded in {elapsed:.1f}s before the stream died"
+              + (f", sampled 1/{args.sample}" if args.sample > 1 else "")
+              + f"{C.RESET}")
+        return
+
     if jsonl:
         summary_obj = {
             "events": total_events, "bytes": total_bytes,
@@ -1619,6 +1673,9 @@ def cmd_allocs(args: argparse.Namespace) -> None:
                 "rss_anon_kb": anon, "swap_kb": swap, "mem_total_kb": total,
                 "baseline_anon_swap_kb": mem_baseline[0],
             }
+        if stream_died[0] is not None:
+            summary_obj["stream_died"] = stream_died[0]
+            summary_obj["process_alive"] = get_pid(args.package) is not None
         print(json.dumps({"summary": summary_obj}))
         return
 

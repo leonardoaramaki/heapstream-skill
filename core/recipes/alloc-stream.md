@@ -86,6 +86,26 @@ python3 <skill>/heapstream.py allocs <pkg> --format jsonl --duration 5
 Every mode ends with a per-class aggregate (count + bytes, sorted by bytes)
 and totals including the agent's `dropped` and `seen` counters.
 
+## Crash / quit post-mortem
+
+If the app dies mid-stream (crash, OOM kill, force-stop, or plain quit),
+the CLI doesn't just error out — it prints a post-mortem:
+
+- whether the process is actually gone or only the agent connection dropped,
+- the **last memory report received before death** (anon RSS + swap vs
+  device RAM, with the Δ since stream start). If the process is gone and
+  the anonymous footprint was high, it calls out an OOM kill as the likely
+  cause,
+- a table of the classes that **allocated the most memory during the
+  stream** (already scoped to your `--prefix`/`--exclude` filters), with
+  Δ/s and ▲ marking what was actively allocating at the time of death —
+  the likely culprits.
+
+In jsonl mode the final summary carries `stream_died` (the reason) and
+`process_alive` instead. To hunt a reproducible crash: start
+`allocs --prefix com.your.app`, drive the crashing flow, read the
+post-mortem.
+
 ## Typical investigations
 
 | Question | Command |
