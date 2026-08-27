@@ -20,7 +20,7 @@
 //! is full, new events are counted as dropped rather than stalling the app.
 
 use crate::jvmti::*;
-use crate::{commands::sig_to_readable, read_line, send_line};
+use crate::{commands::sig_to_readable, send_line};
 use jni_sys::{jclass, jlong, jobject, JNIEnv};
 use std::collections::VecDeque;
 use std::os::raw::c_int;
@@ -333,13 +333,20 @@ pub unsafe fn cmd_alloc_stream(jvmti: Jvmti, fd: c_int, args: &str) {
     // Pump: drain the ring to the socket; between drains, poll the socket
     // for the ALLOC_STOP line (or EOF on client disconnect). Roughly once
     // a second, interleave a MEM status line (anon RSS + swap / total RAM).
+    //
+    // The mid-stream command read is NON-blocking: a blocking byte-wise read
+    // here once parked this thread forever after a poll wake-up with no
+    // usable data (observed as the agent never answering ALLOC_STOP). The
+    // pump must never be able to block indefinitely on the client.
     let mut sent: u64 = 0;
     let mut client_gone = false;
+    let mut stop_requested = false;
     let mut ticks: u32 = 0;
+    let mut cmd_buf: Vec<u8> = Vec::new();
     if !send_mem_line(fd) {
         client_gone = true;
     }
-    while !client_gone {
+    while !client_gone && !stop_requested {
         let mut pfd = libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -352,14 +359,32 @@ pub unsafe fn cmd_alloc_stream(jvmti: Jvmti, fd: c_int, args: &str) {
                 break;
             }
             if pfd.revents & libc::POLLIN != 0 {
-                match read_line(fd) {
-                    Some(line) if line.starts_with("ALLOC_STOP") => break,
-                    Some(_) => {} // ignore anything else mid-stream
-                    None => {
-                        client_gone = true;
-                        break;
+                let mut buf = [0u8; 256];
+                let n = libc::recv(
+                    fd,
+                    buf.as_mut_ptr() as *mut std::os::raw::c_void,
+                    buf.len(),
+                    libc::MSG_DONTWAIT,
+                );
+                if n == 0 {
+                    client_gone = true; // orderly shutdown from the client
+                    break;
+                }
+                if n > 0 {
+                    cmd_buf.extend_from_slice(&buf[..n as usize]);
+                    if cmd_buf
+                        .windows(b"ALLOC_STOP".len())
+                        .any(|w| w == b"ALLOC_STOP")
+                    {
+                        stop_requested = true;
+                    }
+                    // Anything else mid-stream is a client bug; don't let
+                    // garbage accumulate unboundedly.
+                    if cmd_buf.len() > 4096 {
+                        cmd_buf.clear();
                     }
                 }
+                // n < 0: EAGAIN/EINTR after a spurious wake-up — just loop.
             }
         }
         match drain_ring(fd) {
@@ -372,6 +397,15 @@ pub unsafe fn cmd_alloc_stream(jvmti: Jvmti, fd: c_int, args: &str) {
         ticks += 1;
         if ticks % 10 == 0 && !send_mem_line(fd) {
             client_gone = true;
+        }
+        // Heartbeat so a wedged pump is diagnosable from logcat.
+        if ticks % 300 == 0 {
+            crate::logi(&format!(
+                "ALLOC_STREAM pump alive (ticks={}, sent={}, seen={})",
+                ticks,
+                sent,
+                SEEN.load(Ordering::Relaxed)
+            ));
         }
     }
 
