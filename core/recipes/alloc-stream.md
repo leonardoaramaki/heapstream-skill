@@ -43,6 +43,15 @@ python3 <skill>/heapstream.py allocs <pkg> --summary --interval 1 --top 30
 # Spot runaway growth: rank by acceleration against each class's own
 # trailing average. ▲ ×3.2 (red) = sustained ≥2× spike; ↑/↓ = mild trend.
 python3 <skill>/heapstream.py allocs <pkg> --summary --sort growth
+```
+
+The live table repaints in place (no clear-screen flicker), sorts on
+exponentially smoothed rates so rows don't reshuffle every tick, and holds
+each ▲ flag for a few refreshes so a one-interval spike stays catchable.
+"▲ new" flags are suppressed for the first couple of intervals while
+baselines form.
+
+```bash
 
 # Heavy screen: sample 1 in 50 allocations
 python3 <skill>/heapstream.py allocs <pkg> --sample 50

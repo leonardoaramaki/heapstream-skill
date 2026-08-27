@@ -1100,19 +1100,21 @@ def cmd_retainers(args: argparse.Namespace) -> None:
 # Realtime allocation stream CLI
 # ──────────────────────────────────────────────────────────────
 
-# fqcn -> (rate_per_sec, growth_vs_trailing_avg_or_None, is_hot)
+# fqcn -> (smoothed_rate_per_sec, growth_vs_trailing_avg_or_None, is_hot)
 AllocRates = Dict[str, Tuple[float, Optional[float], bool]]
 
 
-def _print_alloc_table(agg: Dict[str, List[int]], top: int,
+def _alloc_table_lines(agg: Dict[str, List[int]], top: int,
                        sort: str = "bytes",
-                       rates: Optional[AllocRates] = None) -> None:
-    """Per-class aggregate table.
+                       rates: Optional[AllocRates] = None) -> List[str]:
+    """Render the per-class aggregate table as a list of lines.
 
     `sort`: bytes | count | rate | growth. rate/growth need `rates` (the
     live view); without it they degrade to count order.
-    `rates` adds Δ/s + trend columns: ▲ marks a class whose current rate is
+    `rates` adds Δ/s + trend columns: ▲ marks a class whose rate spiked to
     ≥2× its own trailing average (or a brand-new class allocating fast).
+    Rates are exponentially smoothed, so the ordering stays stable between
+    refreshes instead of reshuffling on every burst.
     """
     if rates is None and sort in ("rate", "growth"):
         sort = "count"
@@ -1136,23 +1138,23 @@ def _print_alloc_table(agg: Dict[str, List[int]], top: int,
 
     rows = sorted(agg.items(), key=sort_key, reverse=True)[:top]
     if not rows:
-        print(f"  {C.DIM}(no allocations seen yet){C.RESET}")
-        return
+        return [f"  {C.DIM}(no allocations seen yet){C.RESET}"]
 
+    lines: List[str] = []
     fqcn_w = min(64, max(len(k) for k, _ in rows))
     header = f"{'Class':<{fqcn_w}}  {'Count':>10}  {'Bytes':>12}"
     if rates is not None:
         header += f"  {'Δ/s':>8}  trend"
-    print(f"{C.BOLD}{header}{C.RESET}")
-    print("─" * fqcn_w + "  " + "─" * 10 + "  " + "─" * 12
-          + ("  " + "─" * 8 + "  " + "─" * 8 if rates is not None else ""))
+    lines.append(f"{C.BOLD}{header}{C.RESET}")
+    lines.append("─" * fqcn_w + "  " + "─" * 10 + "  " + "─" * 12
+                 + ("  " + "─" * 8 + "  " + "─" * 8 if rates is not None else ""))
 
     for fqcn, (count, nbytes) in rows:
         name = fqcn if len(fqcn) <= fqcn_w else "…" + fqcn[-(fqcn_w - 1):]
         line = f"{name:<{fqcn_w}}  {count:>10}  {fmt_bytes(nbytes):>12}"
         if rates is not None:
             rate, growth, hot = rates.get(fqcn, (0.0, None, False))
-            rate_s = f"{rate:.0f}" if rate else ""
+            rate_s = f"{rate:.0f}" if rate >= 0.5 else ""
             if hot and growth is None:
                 trend = f"{C.RED}▲ new{C.RESET}"
                 line = f"{C.RED}{name}{C.RESET}" + line[len(name):]
@@ -1161,11 +1163,19 @@ def _print_alloc_table(agg: Dict[str, List[int]], top: int,
                 line = f"{C.RED}{name}{C.RESET}" + line[len(name):]
             elif growth is not None and growth >= 1.2:
                 trend = f"{C.YELLOW}↑ ×{growth:.1f}{C.RESET}"
-            elif growth is not None and growth <= 0.8 and rate > 0:
+            elif growth is not None and growth <= 0.8 and rate >= 0.5:
                 trend = f"{C.DIM}↓{C.RESET}"
             else:
                 trend = ""
             line += f"  {rate_s:>8}  {trend}"
+        lines.append(line)
+    return lines
+
+
+def _print_alloc_table(agg: Dict[str, List[int]], top: int,
+                       sort: str = "bytes",
+                       rates: Optional[AllocRates] = None) -> None:
+    for line in _alloc_table_lines(agg, top, sort=sort, rates=rates):
         print(line)
 
 
@@ -1185,9 +1195,15 @@ def cmd_allocs(args: argparse.Namespace) -> None:
     # top; the final cumulative table defaults to bytes.
     live_sort = args.sort or "rate"
     final_sort = args.sort or "bytes"
+    live_first_frame = True
     window: Dict[str, int] = {}     # per-interval count, reset each redraw
     ema: Dict[str, float] = {}      # trailing per-class rate (events/sec)
+    growth_now: Dict[str, float] = {}          # this interval's growth ratio
+    hot_hold: Dict[str, Tuple[Optional[float], int]] = {}  # (growth, intervals left)
     HOT_MIN_EVENTS = 10             # ignore tiny blips when flagging ▲
+    HOT_STICKY = 4                  # keep ▲ visible this many refreshes
+    WARMUP_SNAPS = 2                # no "▲ new" until baselines have formed
+    snaps = 0
 
     def record(ev: AllocEvent) -> None:
         nonlocal total_events, total_bytes
@@ -1199,28 +1215,51 @@ def cmd_allocs(args: argparse.Namespace) -> None:
         window[ev.fqcn] = window.get(ev.fqcn, 0) + 1
 
     def snapshot_rates(dt: float) -> AllocRates:
-        """Fold the current interval into per-class rates + growth flags,
-        then advance the trailing averages and reset the window."""
-        rates: AllocRates = {}
+        """Fold the current interval into the smoothed per-class rates and
+        growth flags, then reset the window.
+
+        The displayed rate is the EMA (not the raw interval count), and a ▲
+        flag sticks around for HOT_STICKY refreshes — both keep the live
+        table stable and readable instead of reshuffling every tick.
+        """
+        nonlocal snaps
+        snaps += 1
+        growth_now.clear()
         for fqcn, wcount in window.items():
             rate = wcount / dt
             prev = ema.get(fqcn)
             if prev is None:
                 # First sighting: no baseline yet — hot if it burst in fast.
-                growth = None
-                hot = wcount >= HOT_MIN_EVENTS
+                # Suppressed during warmup, when *everything* is new.
+                if wcount >= HOT_MIN_EVENTS and snaps > WARMUP_SNAPS:
+                    hot_hold[fqcn] = (None, HOT_STICKY)
                 ema[fqcn] = rate
             else:
                 growth = rate / max(prev, 0.5)
-                hot = wcount >= HOT_MIN_EVENTS and growth >= 2.0
+                growth_now[fqcn] = growth
+                if wcount >= HOT_MIN_EVENTS and growth >= 2.0:
+                    hot_hold[fqcn] = (growth, HOT_STICKY)
                 ema[fqcn] = 0.6 * prev + 0.4 * rate
-            rates[fqcn] = (rate, growth, hot)
         # Classes silent this interval decay toward zero so a later burst
         # registers as growth again.
         for fqcn in ema:
             if fqcn not in window:
                 ema[fqcn] *= 0.6
         window.clear()
+
+        rates: AllocRates = {}
+        for fqcn, smoothed in ema.items():
+            held = hot_hold.get(fqcn)
+            if held is not None:
+                rates[fqcn] = (smoothed, held[0], True)
+            else:
+                rates[fqcn] = (smoothed, growth_now.get(fqcn), False)
+        for fqcn in list(hot_hold):
+            g, left = hot_hold[fqcn]
+            if left <= 1:
+                del hot_hold[fqcn]
+            else:
+                hot_hold[fqcn] = (g, left - 1)
         return rates
 
     def emit(ev: AllocEvent) -> None:
@@ -1259,16 +1298,30 @@ def cmd_allocs(args: argparse.Namespace) -> None:
                     dt = max(now - last_draw, 1e-6)
                     last_draw = now
                     rates = snapshot_rates(dt)
-                    if is_tty:
-                        sys.stdout.write("\033[H\033[2J")
                     elapsed = now - start
-                    print(f"{C.BOLD}allocations — {total_events} events, "
-                          f"{fmt_bytes(total_bytes)}, "
-                          f"{total_events / elapsed if elapsed > 0 else 0:.0f} ev/s"
-                          f"{C.RESET}  {C.DIM}sort={live_sort}  "
-                          f"▲ = ≥2× own trailing rate{C.RESET}\n")
-                    _print_alloc_table(agg, args.top, sort=live_sort,
-                                       rates=rates)
+                    frame = [
+                        f"{C.BOLD}allocations — {total_events} events, "
+                        f"{fmt_bytes(total_bytes)}, "
+                        f"{total_events / elapsed if elapsed > 0 else 0:.0f} ev/s"
+                        f"{C.RESET}  {C.DIM}sort={live_sort}  "
+                        f"▲ = ≥2× own trailing rate{C.RESET}",
+                        "",
+                    ] + _alloc_table_lines(agg, args.top, sort=live_sort,
+                                           rates=rates)
+                    if is_tty:
+                        # Repaint in place: home the cursor, rewrite each
+                        # line erasing its tail, clear anything below. One
+                        # buffered write, no full-screen clear — no flicker.
+                        if live_first_frame:
+                            live_first_frame = False
+                            sys.stdout.write("\033[2J\033[?25l")
+                        sys.stdout.write(
+                            "\033[H"
+                            + "".join(line + "\033[K\n" for line in frame)
+                            + "\033[J")
+                        sys.stdout.flush()
+                    else:
+                        print("\n".join(frame) + "\n")
                 if deadline is not None and now >= deadline:
                     break
         except KeyboardInterrupt:
@@ -1279,6 +1332,9 @@ def cmd_allocs(args: argparse.Namespace) -> None:
             record(ev)
             emit(ev)
     finally:
+        if live and is_tty and not live_first_frame:
+            sys.stdout.write("\033[?25h\n")   # restore the cursor
+            sys.stdout.flush()
         conn.close()
         conn.cleanup_forward()
 
