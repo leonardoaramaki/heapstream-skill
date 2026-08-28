@@ -344,10 +344,19 @@ class AgentConnection:
 
         print(f"{C.DIM}Pushing {so_path.name} to device...{C.RESET}", file=sys.stderr)
         adb("push", str(so_path), tmp_path)
+        # Deploy via copy-to-sibling + atomic rename, never by overwriting
+        # dest_path in place: `cp` truncates/rewrites the same inode, and if a
+        # running process still has that .so mapped, its cold code pages fault
+        # back in torn — observed as a SIGSEGV at a garbage pc inside the
+        # agent minutes after a re-push. rename() swaps the directory entry,
+        # so an already-attached agent keeps executing its original inode.
+        staging_path = f"{dest_path}.staging"
         adb("shell", "run-as", self.package,
-            "cp", tmp_path, dest_path, check=True)
+            "cp", tmp_path, staging_path, check=True)
         adb("shell", "run-as", self.package,
-            "chmod", "755", dest_path, check=True)
+            "chmod", "755", staging_path, check=True)
+        adb("shell", "run-as", self.package,
+            "mv", staging_path, dest_path, check=True)
         adb("shell", "rm", "-f", tmp_path, check=False)
         return dest_path
 
