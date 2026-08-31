@@ -166,7 +166,7 @@ sequenceDiagram
     ART-->>CLI: rows over adb-forwarded socket
     Note over ART: streaming taps JVMTI VMObjectAlloc —<br/>fired for every managed allocation
     CLI->>ART: ALLOC_STOP / QUIT
-    Note over ART: instrumentation fully off;<br/>agent idles until next query
+    Note over ART: instrumentation fully off —<br/>agent idles until next query
 ```
 
 The agent sees exactly what the GC sees — every reachable object with its
