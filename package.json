@@ -26,7 +26,10 @@
     "SKILL.md",
     "README.md",
     "LICENSE",
-    "heapstream.py",
+    "heapstream",
+    "cli/Cargo.toml",
+    "cli/Cargo.lock",
+    "cli/src/",
     "core/",
     "jvmti/Cargo.toml",
     "jvmti/Cargo.lock",
@@ -39,8 +42,10 @@
     "type": "claude-code-skill",
     "entryPoint": "SKILL.md",
     "requires": {
-      "python": ">=3.8",
-      "tools": ["adb"]
+      "tools": [
+        "adb",
+        "cargo"
+      ]
     }
   },
   "engines": {
