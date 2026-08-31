@@ -216,13 +216,10 @@ struct AllocsArgs {
     /// jsonl: one JSON object per event plus a final summary object
     #[arg(long, value_enum, default_value_t = FormatArg::Text)]
     format: FormatArg,
-    /// Write the post-run Markdown report (mermaid charts) to this path
-    /// (default: ./heapstream-report-<timestamp>.md)
-    #[arg(long, value_name = "PATH")]
+    /// Write a post-run Markdown report with mermaid charts. Bare --report
+    /// writes ./heapstream-report-<timestamp>.md; pass PATH to place it.
+    #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "")]
     report: Option<String>,
-    /// Skip the post-run Markdown report
-    #[arg(long)]
-    no_report: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -713,7 +710,7 @@ fn cmd_allocs(args: AllocsArgs) -> Result<()> {
     let dropped = field("dropped").unwrap_or(0);
     let seen = field("seen").unwrap_or(s.stats.total_events);
 
-    if !args.no_report {
+    if let Some(report_path) = &args.report {
         let process_alive =
             s.stream_died.as_ref().map(|_| adb::get_pid(&args.package).is_some());
         let ctx = report::ReportCtx {
@@ -727,7 +724,8 @@ fn cmd_allocs(args: AllocsArgs) -> Result<()> {
             died: s.stream_died.as_deref(),
             process_alive,
         };
-        match report::write(args.report.as_deref(), &ctx, &s) {
+        let path = (!report_path.is_empty()).then_some(report_path.as_str());
+        match report::write(path, &ctx, &s) {
             Ok(path) => eprintln!("{}Report: {}{}", c::DIM, path.display(), c::RESET),
             Err(e) => eprintln!("{}report failed: {e}{}", c::YELLOW, c::RESET),
         }
