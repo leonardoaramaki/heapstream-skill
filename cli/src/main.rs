@@ -248,6 +248,11 @@ pub struct Shared {
     pub last_mem: Option<(u64, u64, u64)>,
     /// anon+swap kB at stream start, for the Δ in memory reports.
     pub mem_baseline: Option<u64>,
+    /// Stream start, the x-origin of the memory chart.
+    pub start: Instant,
+    /// (elapsed seconds, anon+swap MiB) per agent MEM report (~1/s) — the
+    /// realtime memory chart's data. Capped so day-long streams stay light.
+    pub mem_history: Vec<(f64, f64)>,
     /// Set when the agent connection dies mid-stream (app crashed / was
     /// killed / quit) — triggers the post-mortem summary.
     pub stream_died: Option<String>,
@@ -365,6 +370,14 @@ fn pump(
                         s.mem_baseline = Some(mem.0 + mem.1);
                     }
                     s.last_mem = Some(mem);
+                    let elapsed = s.start.elapsed().as_secs_f64();
+                    let used_mib = (mem.0 + mem.1) as f64 / 1024.0;
+                    s.mem_history.push((elapsed, used_mib));
+                    const MEM_HISTORY_CAP: usize = 14_400; // ~4h at 1/s
+                    if s.mem_history.len() > MEM_HISTORY_CAP {
+                        let drop = s.mem_history.len() - MEM_HISTORY_CAP;
+                        s.mem_history.drain(..drop);
+                    }
                 } else if let Some(ev) = parse_alloc_line(&line) {
                     shared.lock().unwrap().stats.record(&ev);
                     on_event(&ev, shared);
@@ -462,6 +475,8 @@ fn cmd_allocs(args: AllocsArgs) -> Result<()> {
         stats: Stats::default(),
         last_mem: None,
         mem_baseline: None,
+        start,
+        mem_history: Vec::new(),
         stream_died: None,
         end_line: None,
     }));

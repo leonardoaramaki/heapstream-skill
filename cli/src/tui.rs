@@ -1,9 +1,10 @@
 //! ratatui live view for `heapstream allocs --summary`.
 //!
-//! Totals line, memory gauge (anon+swap out of device RAM), per-class table
-//! with EMA rates and ▲ trend flags. Keys: q quit, s cycle sort, ↑/↓/PgUp/PgDn
-//! scroll (scroll position survives refreshes — the table renders from an
-//! offset we own, so repopulating never resets it).
+//! Totals line, memory gauge (anon+swap out of device RAM), a realtime
+//! memory chart fed by the agent's ~1/s MEM reports, and the per-class table
+//! with EMA rates and ▲ trend flags. Keys: q quit, s cycle sort, m toggle
+//! chart, ↑/↓/PgUp/PgDn scroll (scroll position survives refreshes — the
+//! table renders from an offset we own, so repopulating never resets it).
 
 use crate::stats::{fmt_bytes, mem_status, sorted_rows, trend_of, Sort};
 use crate::Shared;
@@ -11,8 +12,9 @@ use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Gauge, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Axis, Cell, Chart, Dataset, Gauge, GraphType, Paragraph, Row, Table, TableState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -69,6 +71,8 @@ fn run_inner(
     let mut rows: Vec<RowView> = Vec::new();
     let mut totals = String::new();
     let mut mem: Option<(String, f64)> = None;
+    let mut mem_points: Vec<(f64, f64)> = Vec::new();
+    let mut show_chart = true;
     let mut scroll: usize = 0;
     let mut need_refresh = true;
 
@@ -101,6 +105,7 @@ fn run_inner(
                 s.stats.total_events as f64 / elapsed,
             );
             mem = mem_status(s.last_mem, s.mem_baseline);
+            mem_points = s.mem_history.clone();
             rows = sorted_rows(&s.stats.agg, top, sort, Some(&rates))
                 .into_iter()
                 .map(|(fqcn, a)| {
@@ -121,9 +126,11 @@ fn run_inner(
         }
 
         terminal.draw(|f| {
-            let [totals_a, mem_a, table_a, footer_a] = Layout::vertical([
+            let chart_h = if show_chart && mem_points.len() >= 2 { 9 } else { 0 };
+            let [totals_a, mem_a, chart_a, table_a, footer_a] = Layout::vertical([
                 Constraint::Length(1),
                 Constraint::Length(1),
+                Constraint::Length(chart_h),
                 Constraint::Min(0),
                 Constraint::Length(1),
             ])
@@ -156,6 +163,10 @@ fn run_inner(
                         .gauge_style(Style::new().fg(color)),
                     mem_a,
                 );
+            }
+
+            if chart_h > 0 {
+                f.render_widget(mem_chart(&mem_points), chart_a);
             }
 
             let header = Row::new(["Class", "Count", "Bytes", "Δ/s", "trend"])
@@ -198,6 +209,8 @@ fn run_inner(
                     Span::raw(" quit  "),
                     Span::styled(" s ", Style::new().reversed()),
                     Span::raw(" sort  "),
+                    Span::styled(" m ", Style::new().reversed()),
+                    Span::raw(" chart  "),
                     Span::styled(" ↑/↓ ", Style::new().reversed()),
                     Span::raw(format!(" scroll   heapstream allocs — {package}")),
                 ]))
@@ -217,6 +230,7 @@ fn run_inner(
                         sort = sort.cycle();
                         need_refresh = true;
                     }
+                    KeyCode::Char('m') => show_chart = !show_chart,
                     KeyCode::Up => scroll = scroll.saturating_sub(1),
                     KeyCode::Down => scroll = (scroll + 1).min(rows.len().saturating_sub(1)),
                     KeyCode::PageUp => scroll = scroll.saturating_sub(10),
@@ -227,4 +241,54 @@ fn run_inner(
             }
         }
     }
+}
+
+/// Realtime anon+swap chart: one braille line over the stream's lifetime,
+/// y-bounds hugging the observed range so ups AND downs stay visible even
+/// when the absolute footprint dwarfs the variation.
+fn mem_chart(points: &[(f64, f64)]) -> Chart<'_> {
+    let (x0, x1) = (points.first().unwrap().0, points.last().unwrap().0.max(1.0));
+    let (mut y0, mut y1) = points.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &(_, y)| {
+        (lo.min(y), hi.max(y))
+    });
+    // Pad the range; a flat line still needs non-zero height to render.
+    let pad = ((y1 - y0) * 0.1).max(1.0);
+    y0 = (y0 - pad).max(0.0);
+    y1 += pad;
+
+    let fmt_t = |t: f64| -> String {
+        let t = t as u64;
+        format!("{}:{:02}", t / 60, t % 60)
+    };
+    let x_labels = vec![
+        Span::styled(fmt_t(x0), Style::new().dim()),
+        Span::styled(fmt_t((x0 + x1) / 2.0), Style::new().dim()),
+        Span::styled(fmt_t(x1), Style::new().dim()),
+    ];
+    let y_labels = vec![
+        Span::styled(format!("{y0:.0} MiB"), Style::new().dim()),
+        Span::styled(format!("{:.0} MiB", (y0 + y1) / 2.0), Style::new().dim()),
+        Span::styled(format!("{y1:.0} MiB"), Style::new().dim()),
+    ];
+
+    let dataset = Dataset::default()
+        .name("anon+swap")
+        .marker(Marker::Braille)
+        .graph_type(GraphType::Line)
+        .style(Style::new().fg(Color::Cyan))
+        .data(points);
+
+    Chart::new(vec![dataset])
+        .x_axis(
+            Axis::default()
+                .bounds([x0, x1])
+                .labels(x_labels)
+                .style(Style::new().dim()),
+        )
+        .y_axis(
+            Axis::default()
+                .bounds([y0, y1])
+                .labels(y_labels)
+                .style(Style::new().dim()),
+        )
 }

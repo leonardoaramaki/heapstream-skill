@@ -154,7 +154,9 @@ $HS allocs $PKG --sample 50 --format jsonl   # 1-in-50 sample, machine-readable
 Every mode also reports the app's **Anonymous RSS + Swap vs total device
 RAM** (the OOM-relevant footprint), sampled in-process ~1/s, with a Δ since
 stream start. On a terminal, `--summary` is a full TUI with a memory gauge
-and key bindings (`q` quit, `s` cycle sort, `↑/↓` scroll); set
+a realtime memory chart (anon+swap over time, y-axis hugged to the
+observed range so rises *and* dips stay visible), and key bindings
+(`q` quit, `s` cycle sort, `m` toggle chart, `↑/↓` scroll); set
 `HEAPSTREAM_PLAIN=1` (or pipe the output) for the flicker-free ANSI table
 instead.
 

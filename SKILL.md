@@ -118,7 +118,8 @@ $HS json-element <package> <tag>    # kotlinx JsonElement → text
 
 # Realtime allocation stream — Ctrl-C or --duration ends it with a per-class
 # aggregate. --summary renders a live-updating table instead of raw events
-# (a ratatui TUI on a terminal: q quits, s cycles the sort, arrows scroll;
+# (a ratatui TUI on a terminal with a realtime anon+swap chart:
+# q quits, s cycles the sort, m toggles the chart, arrows scroll;
 # HEAPSTREAM_PLAIN=1 forces the flicker-free plain renderer).
 # Every mode also reports the app's Anonymous RSS + Swap vs device RAM —
 # the OOM-relevant footprint — sampled in-process ~1/s.
