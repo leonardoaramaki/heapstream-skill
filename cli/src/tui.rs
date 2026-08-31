@@ -131,7 +131,8 @@ fn run_inner(
 
         terminal.draw(|f| {
             let chart_h = if show_chart && mem_points.len() >= 2 { 9 } else { 0 };
-            let [totals_a, mem_a, chart_a, table_a, footer_a] = Layout::vertical([
+            let [totals_a, memtext_a, gauge_a, chart_a, table_a, footer_a] = Layout::vertical([
+                Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(chart_h),
@@ -152,8 +153,11 @@ fn run_inner(
                 totals_a,
             );
 
-            // The gauge shows the managed heap's growth toward its effective
-            // limit (heapgrowthlimit / heapsize-with-largeHeap) when the agent
+            // Memory: a text line, then the growth bar on its own line so
+            // the fill/track contrast stays readable (a long label centered
+            // inside the Gauge renders as a flat highlight strip). The bar
+            // tracks the managed heap's growth toward its effective limit
+            // (heapgrowthlimit / heapsize-with-largeHeap) when the agent
             // reports it; otherwise it falls back to anon+swap out of RAM.
             // Thresholds mark OOM proximity: ≥60% yellow, ≥80% red.
             if let Some((text, frac)) = heap.as_ref().or(mem.as_ref()) {
@@ -164,12 +168,14 @@ fn run_inner(
                 } else {
                     Color::Green
                 };
+                f.render_widget(Paragraph::new(text.clone()), memtext_a);
                 f.render_widget(
                     Gauge::default()
                         .ratio(frac.clamp(0.0, 1.0))
-                        .label(text.clone())
-                        .gauge_style(Style::new().fg(color)),
-                    mem_a,
+                        .label(format!("{:.1}%", frac * 100.0))
+                        .use_unicode(true)
+                        .gauge_style(Style::new().fg(color).bg(Color::DarkGray)),
+                    gauge_a,
                 );
             }
 
