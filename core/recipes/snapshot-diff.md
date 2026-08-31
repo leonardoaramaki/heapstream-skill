@@ -11,9 +11,9 @@ the culprit. If you already suspect one, **skip snapshots entirely** and go
 straight to:
 
 ```bash
-python3 $HS instances <pkg> <suspected.fqcn>      # is it on the heap?
-python3 $HS fields    <pkg> <tag>                  # mDestroyed=true?
-python3 $HS retainers <pkg> <tag>                  # who's holding it?
+$HS instances <pkg> <suspected.fqcn>      # is it on the heap?
+$HS fields    <pkg> <tag>                  # mDestroyed=true?
+$HS retainers <pkg> <tag>                  # who's holding it?
 ```
 
 That path is instant — no flow repetition, no `--min-delta` tuning, no waiting
@@ -30,21 +30,21 @@ Use snapshot diff when:
 ## Workflow
 
 ```bash
-HS=~/.claude/skills/heapstream/heapstream.py
+HS=~/.claude/skills/heapstream/heapstream
 PKG=com.example.app
 
 # 1. Settle the app (close all screens you'll measure against, force a GC by
 #    backgrounding/foregrounding once if useful), then snapshot.
-python3 $HS snapshot save $PKG before
+$HS snapshot save $PKG before
 
 # 2. Run the suspected flow N times. More repetitions = clearer signal.
 #    e.g. login → logout × 5
 
 # 3. Snapshot again.
-python3 $HS snapshot save $PKG after
+$HS snapshot save $PKG after
 
 # 4. Diff.
-python3 $HS snapshot diff $PKG before after
+$HS snapshot diff $PKG before after
 ```
 
 The diff prints classes ordered by `|Δcount|` (largest delta first):
@@ -69,24 +69,24 @@ Reading the table:
 
 ```bash
 # Scope the snapshot to your package (much faster on a big heap):
-python3 $HS snapshot save $PKG before --prefix com.example
+$HS snapshot save $PKG before --prefix com.example
 
 # Sort by byte delta instead of count (find what's eating memory, not what
 # leaked instance-wise):
-python3 $HS snapshot diff $PKG before after --by-bytes
+$HS snapshot diff $PKG before after --by-bytes
 
 # Default --min-delta is 1 — every changed class shows up. ONLY raise this
 # if you ran your flow many times AND the result is overwhelming. A single-
 # iteration leak appears at Δcount=1; --min-delta 5 will hide it.
 # Example: after a 10-iteration repro, --min-delta 5 cuts noise from
 # fragments and view-models that legitimately come and go.
-python3 $HS snapshot diff $PKG before after --min-delta 5
+$HS snapshot diff $PKG before after --min-delta 5
 
 # Focus on your code only:
-python3 $HS snapshot diff $PKG before after --filter '^com\.example\.'
+$HS snapshot diff $PKG before after --filter '^com\.example\.'
 
 # Pipe to other tools:
-python3 $HS snapshot diff $PKG before after --format json | jq '.[].fqcn'
+$HS snapshot diff $PKG before after --format json | jq '.[].fqcn'
 ```
 
 ## Storage
@@ -96,8 +96,8 @@ Snapshots live at `~/.cache/heapstream/snapshots/<package>/<name>.json`
 commit, share, or archive.
 
 ```bash
-python3 $HS snapshot list                  # all packages
-python3 $HS snapshot list com.example.app  # snapshots for one package
+$HS snapshot list                  # all packages
+$HS snapshot list com.example.app  # snapshots for one package
 ```
 
 ## Caveats
@@ -120,9 +120,9 @@ python3 $HS snapshot list com.example.app  # snapshots for one package
 Once `diff` names a class:
 
 ```bash
-python3 $HS instances $PKG com.example.LoginViewModel --limit 10
+$HS instances $PKG com.example.LoginViewModel --limit 10
 # Pick a tag from the list, then:
-python3 $HS fields $PKG <tag>
+$HS fields $PKG <tag>
 ```
 
 Field inspection from there is the same as any other heap investigation —

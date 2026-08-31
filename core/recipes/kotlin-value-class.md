@@ -21,7 +21,7 @@ data class Row(val rowId: RowId, val name: String)
 ```
 
 ```
-$ heapstream.py fields <row_tag>
+$ heapstream fields <pkg> <row_tag>
   rowId  java.lang.String  tag=42 "rec1234"
   name   java.lang.String  tag=43 "Alice"
 ```
@@ -40,7 +40,7 @@ val ids: List<UserId> = listOf(UserId("usr1"), UserId("usr2"))
 ```
 
 ```
-$ heapstream.py fields <user_id_box_tag>
+$ heapstream fields <pkg> <user_id_box_tag>
   stringValue  java.lang.String  tag=99 "usr1"
 ```
 
@@ -50,7 +50,7 @@ Drill: `box → stringValue → String`.
 
 The class FQCN matches your value-class type (e.g. `com.example.UserId`) and
 its only field is named like the underlying type's accessor — `stringValue`,
-`intValue`, etc. The `core.lib.read_string_wrapper_list()` helper handles the
+`intValue`, etc. `heapstream list-elements` + a per-element `fields` read handles the
 common `List<MyValueClass>` case.
 
 ## Composite-key keys in maps

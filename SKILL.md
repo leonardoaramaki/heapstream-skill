@@ -54,17 +54,17 @@ The skill ships with three pieces, all under the directory you installed it to
 
 | Path | Purpose |
 |------|---------|
-| `<skill>/heapstream.py` | Low-level CLI driver (attach lifecycle, ADB plumbing, raw queries). |
+| `<skill>/heapstream` | The CLI driver — a shim that builds the Rust binary in `<skill>/cli/` on first use (needs cargo), then execs it. Attach lifecycle, ADB plumbing, raw queries, allocation streaming, snapshots, Hilt tree, Kotlin/JVM drill helpers. |
+| `<skill>/cli/` | The Rust CLI crate (clap + ratatui). |
 | `<skill>/jvmti/` | Native JVMTI agent (Rust crate + build script). |
-| `<skill>/core/lib.py` | Generic Kotlin/JVM pattern helpers (StateFlow, LinkedHashMap, value-class, JsonElement, ArrayList). |
 | `<skill>/core/recipes/*.md` | Pattern guides — read these before drilling into a new domain. |
 
-On first attach, `heapstream.py` downloads the prebuilt `libheapstream.so`
-for the device's ABI from the matching GitHub release. If that fails (or
+On first attach, the CLI downloads the prebuilt `libheapstream.so` for the
+device's ABI from the matching GitHub release. If that fails (or
 `HEAPSTREAM_NO_DOWNLOAD=1` is set), it falls back to building from source:
 
 ```bash
-python3 <skill>/heapstream.py build      # needs Rust toolchain + Android NDK
+<skill>/heapstream build      # needs Rust toolchain + Android NDK
 ```
 
 ## Investigation workflow
@@ -72,8 +72,8 @@ python3 <skill>/heapstream.py build      # needs Rust toolchain + Android NDK
 1. **Create tasks** so the user sees progress.
 2. **Resolve the target app** — the user may pass a package name, set
    `HEAPSTREAM_PACKAGE_PATTERN`, or you may need to ask.
-3. **Find candidate classes** — `python3 <skill>/heapstream.py classes <pkg> --prefix com.example` to list FQCNs.
-4. **Count instances** — `python3 <skill>/heapstream.py instances <pkg> <fqcn> --limit 1` to confirm a class is alive and get the count.
+3. **Find candidate classes** — `<skill>/heapstream classes <pkg> --prefix com.example` to list FQCNs.
+4. **Count instances** — `<skill>/heapstream instances <pkg> <fqcn> --limit 1` to confirm a class is alive and get the count.
 5. **Inspect** — `fields <tag>` / `string <tag>` / `methods <tag>` / `invoke <tag> <method>`.
 6. **For Kotlin patterns** — read the matching recipe before guessing field layouts:
    - `core/recipes/leak-activity.md` — Activity leak hunt (instances → mDestroyed → retainers chain)
@@ -93,26 +93,36 @@ python3 <skill>/heapstream.py build      # needs Rust toolchain + Android NDK
 
 ## Low-level CLI
 
+`HS=<skill>/heapstream` below. `<package>` is the running app's package name
+(`com.example.app`) — get it from `adb shell ps -A | grep com.example`.
+
 ```bash
-python3 <skill>/heapstream.py classes <package> [--prefix com.example]
-python3 <skill>/heapstream.py instances <package> <fqcn> [--limit N]
-python3 <skill>/heapstream.py fields <package> <tag>
-python3 <skill>/heapstream.py string <package> <tag>
-python3 <skill>/heapstream.py methods <package> <tag>
-python3 <skill>/heapstream.py invoke <package> <tag> <method_name>
-python3 <skill>/heapstream.py class-of <package> <tag>
-python3 <skill>/heapstream.py retainers <package> <tag> [--limit N]
-python3 <skill>/heapstream.py statics <package> <tag>     # static fields of the tag's class
-python3 <skill>/heapstream.py hilt-tree <package> [--prefix com.example] [--top N]
+$HS classes <package> [--prefix com.example]
+$HS instances <package> <fqcn> [--limit N]
+$HS fields <package> <tag>
+$HS string <package> <tag>
+$HS methods <package> <tag>
+$HS invoke <package> <tag> <method_name>
+$HS class-of <package> <tag>
+$HS retainers <package> <tag> [--limit N]
+$HS statics <package> <tag>       # static fields of the tag's class
+$HS hilt-tree <package> [--prefix com.example] [--top N]
     # Live Hilt component → modules → bindings tree.
+
+# Kotlin/JVM drill helpers (JVMTI can't read array elements directly —
+# these walk the structures the right way; see core/recipes/).
+$HS list-elements <package> <tag>   # List/Iterable via iterator(): tag per element
+$HS map-entries <package> <tag>     # LinkedHashMap head→after walk: key/value tags
+$HS stateflow <package> <tag>       # StateFlow _state$volatile deref: value tag/class
+$HS json-element <package> <tag>    # kotlinx JsonElement → text
 
 # Realtime allocation stream — Ctrl-C or --duration ends it with a per-class
 # aggregate. --summary renders a live-updating table instead of raw events
-# (a full Textual TUI when `pip install textual` is present; q quits,
-# s cycles the sort; HEAPSTREAM_PLAIN=1 forces the plain renderer).
+# (a ratatui TUI on a terminal: q quits, s cycles the sort, arrows scroll;
+# HEAPSTREAM_PLAIN=1 forces the flicker-free plain renderer).
 # Every mode also reports the app's Anonymous RSS + Swap vs device RAM —
 # the OOM-relevant footprint — sampled in-process ~1/s.
-python3 <skill>/heapstream.py allocs <package> [--prefix com.example]
+$HS allocs <package> [--prefix com.example]
     [--exclude com.noisy.sdk] [--sample N] [--duration S] [--summary]
     [--top N] [--format jsonl] [--sort rate|growth|bytes|count]
     [--stacks [DEPTH]]
@@ -127,95 +137,39 @@ python3 <skill>/heapstream.py allocs <package> [--prefix com.example]
     # classes that allocated the most within the filter, with at-death Δ/s.
 
 # Snapshot diffs — capture two points, see what grew between them.
-python3 <skill>/heapstream.py snapshot save <package> <name> [--prefix com.example]
-python3 <skill>/heapstream.py snapshot list [<package>]
-python3 <skill>/heapstream.py snapshot diff <package> <before> <after>
+$HS snapshot save <package> <name> [--prefix com.example]
+$HS snapshot list [<package>]
+$HS snapshot diff <package> <before> <after>
     [--top N] [--by-bytes] [--min-delta N] [--filter REGEX] [--format json]
 ```
 
-`<package>` is the running app's package name (`com.example.app`). Get it from
-`adb shell ps -A | grep com.example`.
-
-## Python API
-
-For ad-hoc queries the CLI doesn't cover:
-
-```python
-import sys
-sys.path.insert(0, '<skill>')             # makes 'heapstream' importable
-sys.path.insert(0, '<skill>/core')        # makes 'lib' importable
-
-from core.lib import (
-    connect,                  # → (conn, package)
-    detect_package,           # substring match against ps -A
-    list_elements,            # ArrayList → [tags]
-    read_string_list,         # List<String> → [str]
-    read_string_wrapper_list, # List<MyValueClass> → [str]
-    read_stateflow_string,    # StateFlow<String> → str
-    read_stateflow_map_tag,   # StateFlow<Map<…>> → map tag
-    traverse_linked_hash_map, # yields (key_tag, val_tag)
-    read_json_element,        # JsonPrimitive → str
-    # Hilt / Dagger graph reconstruction:
-    find_hilt_components,     # → {scope: [fqcn, …]}
-    walk_hilt_component,      # → (modules, [ProviderInfo, …])
-    read_provider,            # one Provider field → ProviderInfo
-    find_scope_owner,         # ScopeCImpl → owning Activity/Fragment
-)
-from heapstream import (
-    AgentConnection,
-    take_snapshot, save_snapshot, load_snapshot, diff_snapshots,
-)
-
-conn, pkg = connect(package_pattern='com.example')   # or package='com.example.app'
-try:
-    classes = conn.list_classes(prefix='com.example')
-    instances, total, total_bytes = conn.instances('com.example.Foo', limit=100)
-    fields = conn.fields(tag=42)               # List[FieldInfo]
-    value = conn.string(tag=42)                # → str
-    result = conn.invoke(tag=42, 'toString')   # no-arg methods only
-    fqcn = conn.class_of(tag=42)               # → 'com.example.Foo'
-    rows, total = conn.retainers(tag=42)       # → ([Retainer, …], total)
-    statics = conn.statics(tag=42)             # → List[FieldInfo] (statics of the class)
-
-    # Realtime allocation stream — see core/recipes/alloc-stream.md
-    conn.alloc_stream_start(prefix='com.example', sample=1)
-    for ev in conn.alloc_events(tick=0.5):     # AllocEvent(size, fqcn, thread), None on idle
-        if ev and should_stop:
-            break
-    tail, end = conn.alloc_stream_stop()       # drains to "END <n> dropped=… seen=…"
-
-    # Snapshot diff — see core/recipes/snapshot-diff.md
-    before = take_snapshot(conn, prefix='com.example')   # → {fqcn: (count, bytes)}
-    save_snapshot(pkg, 'before', before, prefix='com.example')
-    # ...do the user flow...
-    after = take_snapshot(conn, prefix='com.example')
-    rows = diff_snapshots(before, after)        # → List[DiffRow]
-finally:
-    conn.close()
-    conn.cleanup_forward()
-```
+For ad-hoc queries the CLI doesn't cover directly, compose commands: every
+object reference prints as `tag=N`, and every command accepts a tag — chain
+`fields → string/invoke/class-of/retainers` to drill any structure. Use
+`--format jsonl` on `allocs` (and `--format json` on `snapshot diff`) when a
+script needs to parse the output.
 
 ## Project extensions (when present)
 
-Many users layer their own helpers on top of this skill — a small Python module
-that pins `connect()` to their app's package and adds domain-specific drill
-helpers. The convention is:
+Many users layer their own helpers on top of this skill — thin scripts that
+pin the package name and chain CLI calls into domain-specific queries. The
+convention is:
 
 - `<project>/heapstream-ext/` (or `.claude/skills/<project>-heap/`) holds
-  `_lib.py` + scripts + recipes.
-- `_lib.py` re-exports the generics from `core.lib` and adds project helpers.
-- Each script is a thin wrapper that `import _lib` and prints a domain query.
+  scripts + recipes.
+- Each script wraps `<skill>/heapstream …` invocations and prints a domain
+  query (any language; the CLI is the API).
 
 When the user has an extension installed:
 
-1. Map the user's question to one of their scripts first (`python3 <ext>/active_state.py`, etc.).
-2. Read their `_lib.py` to find domain helpers before writing inline Python.
+1. Map the user's question to one of their scripts first.
+2. Read their scripts to find domain drill paths before improvising.
 3. Read their `recipes/*.md` to learn class layouts.
-4. Fall back to the generic CLI / API only when no extension covers the query.
+4. Fall back to the generic CLI only when no extension covers the query.
 
 If the user asks a question that's clearly project-specific and no extension is
-present, offer to help them write one — start by adding a `connect()` wrapper
-that pins their package pattern, then build helpers as patterns emerge.
+present, offer to help them write one — start with a script that pins their
+package name, then build helpers as patterns emerge.
 
 ## Error handling
 
@@ -224,8 +178,8 @@ that pins their package pattern, then build helpers as patterns emerge.
 | `Process X not running` | App killed/never started | Relaunch the app, retry. |
 | `Cannot connect to agent on port …` | Stale adb forward, agent gone | `adb forward --remove tcp:19876`, retry. |
 | `attach-agent failed` | Non-debuggable app on a non-rooted device | Use a debug build, or rooted device/emulator. |
-| `Heap agent did not respond to PING` | Agent crashed mid-load | `adb logcat -s heapstream` for the C agent's logs. |
-| Loop hangs on `invoke` | Method threw or returned a deadlocked future | Always wrap `invoke` calls scanning many objects in try/except. |
+| `Heap agent did not respond to PING` | Agent crashed mid-load | `adb logcat -s heapstream` for the agent's logs. |
+| Loop hangs on `invoke` | Method threw or returned a deadlocked future | Scripted loops over many objects must tolerate per-object `invoke` failures and continue. |
 | `ERR unknown command` for `RETAINERS`/`CLASS_OF`/`ALLOC_STREAM` | Stale `libheapstream.so` from before these commands existed | Re-fetch/rebuild the agent, `am force-stop <pkg>`, relaunch, re-attach (the agent stays loaded for the process lifetime). |
 | `ERR allocation stream already active` | Another client (or an orphaned one) left a stream running | Wait for it to stop, or force-stop + relaunch the app. |
 | App noticeably slow during `allocs` | Expected — ART leaves fast-path allocation while streaming | Scope with `--prefix`, add `--sample 50`, keep sessions short. Overhead fully disappears when the stream stops. |

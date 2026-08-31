@@ -10,7 +10,7 @@ shadow fields (`length`, internal accounting), not the array elements
 themselves. You get back rows like:
 
 ```
-$ heapstream.py fields <array_tag>
+$ heapstream fields <pkg> <array_tag>
   $shadow$_klass_  …
   $shadow$_monitor_  …
 ```
@@ -19,17 +19,15 @@ That's it.
 
 ### Use the iterator pattern instead
 
-```python
-from core.lib import list_elements
-for elem_tag in list_elements(conn, list_tag):
-    …
+```bash
+heapstream list-elements <pkg> <list_tag>   # tag + class per element
 ```
 
 Implementation: invokes `iterator()`, then loops `hasNext()` + `next()`.
 Slower than direct reads (one socket round-trip per element) but reliable.
 
-For `List<String>` and `List<MyValueClass>` see the dedicated helpers
-`read_string_list` and `read_string_wrapper_list`.
+For `List<String>` follow up with `heapstream string <pkg> <tag>` per element;
+for boxed value classes, `heapstream fields <pkg> <tag>` → `stringValue`.
 
 ## LinkedHashMap — head→after chain, not the bucket array
 
@@ -53,13 +51,11 @@ Entry
 
 Walk `head → after → after → …` to enumerate entries:
 
-```python
-from core.lib import traverse_linked_hash_map
-for key_tag, value_tag in traverse_linked_hash_map(conn, map_tag):
-    …
+```bash
+heapstream map-entries <pkg> <map_tag>   # key/value tag + class per entry
 ```
 
-The helper guards against malformed/circular chains with a visited-set.
+The walk guards against malformed/circular chains with a visited-set.
 
 ## Plain `HashMap` (no insertion order)
 
@@ -77,8 +73,8 @@ as a LinkedHashMap, so the `head→after` walk usually applies.
 
 `LinkedHashSet` is implemented as a `LinkedHashMap<E, PRESENT>` internally.
 Read the underlying `map` field (drill `set.map`) and use
-`traverse_linked_hash_map` — the values are an internal sentinel `PRESENT`,
-just yield the keys.
+`heapstream map-entries` — the values are an internal sentinel `PRESENT`,
+only the keys matter.
 
 ## ConcurrentHashMap
 

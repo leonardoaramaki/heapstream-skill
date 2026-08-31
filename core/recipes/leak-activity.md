@@ -29,11 +29,11 @@ you've named the suspect Activity.
 ## 1. Find Activity instances on heap
 
 ```bash
-HS=~/.claude/skills/heapstream/heapstream.py
+HS=~/.claude/skills/heapstream/heapstream
 PKG=com.example.app
 ACTIVITY=com.example.app.MainActivity
 
-python3 $HS instances $PKG $ACTIVITY
+$HS instances $PKG $ACTIVITY
 ```
 
 Expected: 1 per active task. Anything higher (or > 0 when this Activity
@@ -48,7 +48,7 @@ isn't on screen) is suspicious. Note the tags — you'll use them next.
 For each tag from step 1:
 
 ```bash
-python3 $HS fields $PKG <tag> | grep -E '(mDestroyed|mFinished|mResumed)'
+$HS fields $PKG <tag> | grep -E '(mDestroyed|mFinished|mResumed)'
 ```
 
 Look for **`mDestroyed = true`** (or `mFinished = true`). That's the
@@ -62,7 +62,7 @@ backstack). Skip it.
 For a leaked tag:
 
 ```bash
-python3 $HS retainers $PKG <leaked_tag>
+$HS retainers $PKG <leaked_tag>
 ```
 
 Output is one row per inbound edge:
@@ -85,7 +85,7 @@ Pick a non-root retainer (`STATIC_FIELD` first if there is one — that's
 usually the chain's anchor) and read its fields:
 
 ```bash
-python3 $HS fields $PKG 8421
+$HS fields $PKG 8421
 ```
 
 Look for any field whose value is `tag=<leaked_tag>` — that's the smoking
@@ -106,7 +106,7 @@ If the immediate retainer is itself unexpected (e.g. a random `ArrayList`),
 recurse:
 
 ```bash
-python3 $HS retainers $PKG 8421     # who holds FooManager?
+$HS retainers $PKG 8421     # who holds FooManager?
 ```
 
 Repeat until you see `STATIC_FIELD` or `ROOT_*` — that's the chain's anchor.
@@ -132,25 +132,25 @@ Most Activity leaks bottom out at:
 ## End-to-end example
 
 ```bash
-$ python3 $HS instances $PKG com.example.app.MainActivity
+$ $HS instances $PKG com.example.app.MainActivity
          Tag        Size
 ─────────────  ──────────
          101       432 B
          207       432 B
 2 of 2 instances, 864 B total
 
-$ python3 $HS fields $PKG 207 | grep mDestroyed
+$ $HS fields $PKG 207 | grep mDestroyed
   mDestroyed       boolean    true        # leaked
 
-$ python3 $HS retainers $PKG 207
+$ $HS retainers $PKG 207
   FIELD            tag=8421       com.example.FooManager
 1 retainer
 
-$ python3 $HS retainers $PKG 8421
+$ $HS retainers $PKG 8421
   STATIC_FIELD     tag=8312       com.example.AppSingleton$Companion
 1 retainer
 
-$ python3 $HS fields $PKG 8421 | grep tag=207
+$ $HS fields $PKG 8421 | grep tag=207
   lastActivity     com.example.app.MainActivity   tag=207
 ```
 

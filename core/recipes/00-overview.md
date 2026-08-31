@@ -6,7 +6,7 @@ app, independent of any specific project.
 
 When investigating a new app:
 
-1. **Find the right entry point** — `heapstream.py classes --prefix com.example`
+1. **Find the right entry point** — `heapstream classes <pkg> --prefix com.example`
    to enumerate FQCNs, then `instances <fqcn> --limit 1` to confirm the class is
    alive on the heap.
 2. **Map the source to the heap** — open the `.kt` file, then walk the field

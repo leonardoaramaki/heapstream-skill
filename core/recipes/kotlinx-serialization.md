@@ -15,11 +15,10 @@ JsonPrimitive
 └── isString   boolean            true if quoted in JSON
 ```
 
-```python
-fields = {f.name: f for f in conn.fields(json_tag)}
-content_field = fields.get('content')
-if content_field and content_field.ref_tag:
-    value = conn.string(content_field.ref_tag)
+```bash
+heapstream fields <pkg> <json_tag>          # content → tag=N "…"
+heapstream string <pkg> <content_tag>
+# …or in one step: heapstream json-element <pkg> <json_tag>
 ```
 
 `isString` distinguishes `"42"` (string) from `42` (number). Both have a
@@ -29,7 +28,7 @@ if content_field and content_field.ref_tag:
 
 A singleton with no `content` field. Detect it by the FQCN
 (`kotlinx.serialization.json.JsonNull$INSTANCE`) or by `content` being absent
-in `fields()`.
+in `fields`.
 
 ## JsonArray / JsonObject
 
@@ -37,18 +36,13 @@ These wrap a `List<JsonElement>` / `Map<String, JsonElement>` respectively.
 There is no `content` field. Two options:
 
 1. **Recurse**: drill into `.content` (the wrapped collection) and walk it
-   with `list_elements` / `traverse_linked_hash_map`, calling
-   `read_json_element` on each child tag.
-2. **Bail to toString**: when you only need a flat preview, fall back:
+   with `list-elements` / `map-entries`, calling `json-element` on each child
+   tag.
+2. **Bail to toString**: when you only need a flat preview, fall back to
+   `heapstream invoke <pkg> <json_tag> toString` and resolve the returned
+   String tag.
 
-```python
-result = conn.invoke(json_tag, 'toString')
-m = re.search(r'tag=(\d+)', result)
-if m:
-    return conn.string(int(m.group(1)))
-```
-
-The `core.lib.read_json_element` helper does the JsonPrimitive read first and
+`heapstream json-element <pkg> <tag>` does the JsonPrimitive read first and
 falls back to toString for the composites — convenient default for
 "give me a string preview of this cell value".
 

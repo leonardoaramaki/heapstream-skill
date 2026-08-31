@@ -30,10 +30,10 @@ on production-signed apps.
 
 What happens when you run a query:
 
-1. `heapstream.py` pushes `libheapstream.so` to `/data/local/tmp/<pkg>/`.
+1. The `heapstream` CLI pushes `libheapstream.so` to the app's `code_cache`.
 2. `am attach-agent <pkg> <path>` tells ART to load the agent into the
-   running process. The agent opens a Unix socket; the Python driver reaches
-   it via `adb forward`.
+   running process. The agent opens a Unix socket; the CLI reaches it via
+   `adb forward`.
 3. Each command (`instances`, `fields`, `retainers`, …) maps to a JVMTI
    primitive (`IterateThroughHeap`, `GetObjectsWithTags`, `GetFieldValue`,
    `FollowReferences`). The agent sees exactly what the GC sees — every
@@ -73,11 +73,12 @@ git clone https://github.com/leonardoaramaki/heapstream-skill.git \
   JVMTI attach requires one of the two.
 - Android **8.0+ (API 26)** on the device.
 
-(That's it. No NDK, no Python deps beyond stdlib, no Java/Kotlin install.)
+(That's it. The CLI is a Rust binary built once on first use — cargo is the
+only tool requirement. No NDK, no Python, no Java/Kotlin install.)
 
 ## How `libheapstream.so` gets there
 
-First time you query a device, `heapstream.py` looks for a cached
+First time you query a device, the CLI looks for a cached
 `jvmti/build/<abi>/libheapstream.so`. If missing, it tries — in order:
 
 1. **Download** the prebuilt for the device's ABI from
@@ -95,7 +96,7 @@ You can also pre-warm the cache explicitly:
 
 ```bash
 # Force a from-source build for both ABIs (Rust toolchain + NDK):
-python3 ~/.claude/skills/heapstream/heapstream.py build
+~/.claude/skills/heapstream/heapstream build
 
 # Or pull the prebuilts manually:
 curl -L https://github.com/leonardoaramaki/heapstream-skill/releases/latest/download/heapstream-prebuilt-v0.2.0.tar.gz \
@@ -115,37 +116,39 @@ Or invoke explicitly: `/heapstream how many MyService objects are alive?`
 
 ### CLI (no AI loop)
 
+The CLI is a native Rust binary with a [ratatui](https://ratatui.rs) TUI.
+`heapstream` at the repo root is a shim that builds it on first use (cargo
+required once), then execs it:
+
 ```bash
-HS=~/.claude/skills/heapstream/heapstream.py
+HS=~/.claude/skills/heapstream/heapstream
 PKG=$(adb shell ps -A | grep com.example.app | awk '{print $NF}' | head -1)
 
-python3 $HS classes   $PKG --prefix com.example
-python3 $HS instances $PKG com.example.MyClass --limit 100
-python3 $HS fields    $PKG <tag>
-python3 $HS string    $PKG <tag>
-python3 $HS methods   $PKG <tag>
-python3 $HS invoke    $PKG <tag> toString
+$HS classes   $PKG --prefix com.example
+$HS instances $PKG com.example.MyClass --limit 100
+$HS fields    $PKG <tag>
+$HS string    $PKG <tag>
+$HS methods   $PKG <tag>
+$HS invoke    $PKG <tag> toString
+
+# Kotlin/JVM drills (arrays/maps aren't directly readable via JVMTI)
+$HS list-elements $PKG <list_tag>     # iterator() walk: tag per element
+$HS map-entries   $PKG <map_tag>      # LinkedHashMap head→after walk
+$HS stateflow     $PKG <flow_tag>     # _state$volatile deref
+$HS json-element  $PKG <tag>          # kotlinx JsonElement → text
 
 # "What grew during this flow?" — snapshot diff
-python3 $HS snapshot save $PKG before --prefix com.example
+$HS snapshot save $PKG before --prefix com.example
 # …run the suspected flow a few times…
-python3 $HS snapshot save $PKG after  --prefix com.example
-python3 $HS snapshot diff $PKG before after
+$HS snapshot save $PKG after  --prefix com.example
+$HS snapshot diff $PKG before after
 
 # "What's allocating right now?" — realtime allocation stream
-python3 $HS allocs $PKG                          # every allocation, live; Ctrl-C to stop
-python3 $HS allocs $PKG --prefix com.example     # only your classes (filtered in-process)
-python3 $HS allocs $PKG --exclude io.noisy.sdk   # drop a noisy package (repeatable)
-python3 $HS allocs $PKG --summary --duration 10  # live per-class table for 10s
-python3 $HS allocs $PKG --sample 50 --format jsonl   # 1-in-50 sample, machine-readable
-```
-
-`allocs` also ships as a native Rust binary with a [ratatui](https://ratatui.rs)
-TUI — same flags, same protocol, no Python needed at stream time:
-
-```bash
-cargo build --release --manifest-path cli/Cargo.toml
-./cli/target/release/heapstream allocs $PKG --summary --duration 10
+$HS allocs $PKG                          # every allocation, live; Ctrl-C to stop
+$HS allocs $PKG --prefix com.example     # only your classes (filtered in-process)
+$HS allocs $PKG --exclude io.noisy.sdk   # drop a noisy package (repeatable)
+$HS allocs $PKG --summary --duration 10  # live per-class table for 10s
+$HS allocs $PKG --sample 50 --format jsonl   # 1-in-50 sample, machine-readable
 ```
 
 Every mode also reports the app's **Anonymous RSS + Swap vs total device
@@ -153,8 +156,7 @@ RAM** (the OOM-relevant footprint), sampled in-process ~1/s, with a Δ since
 stream start. On a terminal, `--summary` is a full TUI with a memory gauge
 and key bindings (`q` quit, `s` cycle sort, `↑/↓` scroll); set
 `HEAPSTREAM_PLAIN=1` (or pipe the output) for the flicker-free ANSI table
-instead. The Python `--summary` equally falls back from its optional
-`textual` TUI to the ANSI table.
+instead.
 
 `allocs` taps JVMTI `VMObjectAlloc` events — on ART these fire for every
 managed allocation — and streams `(size, class, thread)` rows over the
@@ -163,26 +165,14 @@ runtime leaves its fast-path allocators, so the app runs slower; scope with
 `--prefix`/`--sample` and keep sessions short. The instrumentation is fully
 removed the moment the stream stops. See `core/recipes/alloc-stream.md`.
 
-### Python API
+### Scripting
 
-```python
-import sys
-sys.path.insert(0, '/path/to/heapstream-skill')
-from core.lib import connect, traverse_linked_hash_map
+Every object reference prints as `tag=N` and every command accepts a tag, so
+drills compose in any language by chaining CLI calls
+(`fields → string/invoke/class-of/retainers`). For machine-readable output use
+`allocs --format jsonl` and `snapshot diff --format json`.
 
-conn, package = connect(package_pattern='com.example')
-try:
-    classes = conn.list_classes(prefix='com.example')
-    instances, total, total_bytes = conn.instances('com.example.Foo', limit=100)
-    for inst in instances:
-        fields = conn.fields(inst.tag)
-        # …
-finally:
-    conn.close()
-    conn.cleanup_forward()
-```
-
-See `core/recipes/00-overview.md` for the full helper reference.
+See `core/recipes/00-overview.md` for the pattern reference.
 
 ## Project extensions
 
@@ -193,71 +183,28 @@ investigations, layer a thin extension on top:
 my-android-app/
 └── .claude/skills/myapp-heap/
     ├── SKILL.md          # auto-triggers on "what's the active session?"
-    ├── _lib.py           # imports core.lib + adds get_active_session(), …
-    ├── scripts/          # one .py per common query
-    │   ├── current_user.py
+    ├── scripts/          # one script per common query (any language)
+    │   ├── current_user.sh
     │   └── …
     └── recipes/          # markdown notes on your app's class layouts
         └── session.md
 ```
 
-`_lib.py` boilerplate:
+Each extension script pins the package name and chains CLI calls:
 
-```python
-import sys
-from pathlib import Path
+```bash
+#!/usr/bin/env bash
+# Show the current logged-in user.
+HS=~/.claude/skills/heapstream/heapstream
+PKG=com.example.myapp
 
-# Point at the installed heapstream-skill (adjust the path if installed elsewhere).
-HEAPSTREAM = Path.home() / '.claude' / 'skills' / 'heapstream'
-sys.path.insert(0, str(HEAPSTREAM))
-
-from core.lib import connect as _core_connect
-from core.lib import (                # re-export so scripts can `from _lib import …`
-    list_elements, read_string_list, read_string_wrapper_list,
-    read_stateflow_string, read_stateflow_map_tag,
-    traverse_linked_hash_map, read_json_element,
-)
-from heapstream import AgentConnection
-
-PACKAGE_PATTERN = 'com.example.myapp'
-
-def connect():
-    """Auto-detect the running app and attach the agent."""
-    return _core_connect(package_pattern=PACKAGE_PATTERN)
-
-def get_active_session(conn: AgentConnection) -> dict:
-    """Project-specific drill into MyApp.SessionManager.current."""
-    insts, _, _ = conn.instances('com.example.myapp.session.SessionManager', limit=1)
-    if not insts:
-        return {}
-    fields = {f.name: f for f in conn.fields(insts[0].tag)}
-    # … your drill logic here, leaning on read_stateflow_string / …
-    return {}
-```
-
-Each extension script:
-
-```python
-#!/usr/bin/env python3
-"""Show the current logged-in user."""
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parent))
-from _lib import connect, get_active_session
-
-def main():
-    conn, _ = connect()
-    try:
-        print(get_active_session(conn))
-    finally:
-        conn.close(); conn.cleanup_forward()
-
-if __name__ == '__main__':
-    main()
+TAG=$($HS instances $PKG com.example.myapp.session.SessionManager --limit 1 \
+      | sed -n '3p' | awk '{print $1}')
+$HS fields $PKG "$TAG"          # → drill from here (stateflow / string / …)
 ```
 
 When a user asks Claude Code a project-specific heap question, it'll prefer
-running your extension scripts over inline Python.
+running your extension scripts over improvising drills.
 
 ## What this is built on
 
@@ -267,11 +214,10 @@ running your extension scripts over inline Python.
   STATICS / ALLOC_STREAM / QUIT`). The JVMTI FFI surface is hand-written in
   `jvmti/src/jvmti.rs`, transcribed from the `jvmti.h` kept in-repo as the
   ABI reference.
-- **`heapstream.py`** — Python driver that pushes/loads the agent, sets up
-  the adb forward, and wraps the protocol as `AgentConnection`.
-- **`core/lib.py`** — Kotlin/JVM pattern helpers built on top of
-  `AgentConnection` (StateFlow drill, LinkedHashMap traversal, value-class
-  wrapper drilling, `JsonElement` reads).
+- **`cli/`** — the Rust CLI (clap + ratatui): pushes/loads the agent, sets
+  up the adb forward, wraps the protocol, and layers the Kotlin/JVM pattern
+  helpers on top (StateFlow drill, LinkedHashMap traversal, `JsonElement`
+  reads). `heapstream` at the repo root builds and execs it.
 - **`core/recipes/`** — markdown guides documenting these patterns matched to
   source-level Kotlin idioms.
 
@@ -280,7 +226,7 @@ running your extension scripts over inline Python.
 - **No-arg methods only** for `invoke`. Methods with parameters can't be called
   via JVMTI without bytecode generation.
 - **`Object[]` arrays** don't expose elements via `fields` — you must iterate
-  via `iterator()` (the `list_elements` helper handles this).
+  via `iterator()` (`heapstream list-elements` handles this).
 - **`HashMap`** has no insertion-order chain; only `LinkedHashMap` (and Kotlin's
   default `mapOf` / `mutableMapOf`) can be traversed cheaply.
 - **`SharedFlow`** (without the `State` prefix) doesn't expose a current value

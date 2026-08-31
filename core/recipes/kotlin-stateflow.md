@@ -14,7 +14,7 @@ flow_object
 ```
 
 ```
-$ heapstream.py fields <flow_tag>
+$ heapstream fields <pkg> <flow_tag>
   _state$volatile      java.lang.Object         tag=… (the current value)
   _updateCollectors$…  …                        (subscriber bookkeeping)
   slots$volatile       …
@@ -24,30 +24,20 @@ $ heapstream.py fields <flow_tag>
 
 ### `StateFlow<String>` (or `StateFlow<MyId>` where MyId wraps a String)
 
-```python
-from core.lib import read_stateflow_string
-value = read_stateflow_string(conn, flow_tag)
+```bash
+heapstream stateflow <pkg> <flow_tag>     # prints the value tag + class,
+                                          # and the text when it's a String
 ```
 
-Drill chain: `flow → _state$volatile → stringValue → String`.
-
-If the payload is a plain `String` (no value-class wrapper), the helper still
-works: `stringValue` lookup falls through and the helper returns ''. In that
-case, drop down to manual drilling:
-
-```python
-ff = {f.name: f for f in conn.fields(flow_tag)}
-state_tag = ff['_state$volatile'].ref_tag
-value = conn.string(state_tag)
-```
+Drill chain: `flow → _state$volatile → value`. For a value-class wrapper,
+follow up with `heapstream fields <pkg> <value_tag>` and read `stringValue`
+(then `heapstream string <pkg> <string_tag>`).
 
 ### `StateFlow<Map<…>>`
 
-```python
-from core.lib import read_stateflow_map_tag, traverse_linked_hash_map
-map_tag = read_stateflow_map_tag(conn, flow_tag)
-for k_tag, v_tag in traverse_linked_hash_map(conn, map_tag):
-    …
+```bash
+heapstream stateflow   <pkg> <flow_tag>   # → map tag
+heapstream map-entries <pkg> <map_tag>    # → (key_tag, value_tag) per entry
 ```
 
 For `MutableStateFlow<Map<…>>`, `_state$volatile` IS the map directly — no
@@ -55,11 +45,9 @@ further drill needed.
 
 ### `StateFlow<List<…>>`
 
-```python
-ff = {f.name: f for f in conn.fields(flow_tag)}
-list_tag = ff['_state$volatile'].ref_tag
-for elem_tag in list_elements(conn, list_tag):
-    …
+```bash
+heapstream stateflow     <pkg> <flow_tag>   # → list tag
+heapstream list-elements <pkg> <list_tag>   # → tag + class per element
 ```
 
 ### `StateFlow<Boolean>` / `StateFlow<Int>` / primitive payloads
@@ -67,10 +55,9 @@ for elem_tag in list_elements(conn, list_tag):
 Primitives are boxed inside the `_state$volatile` slot. Read the box's
 single field:
 
-```python
-ff = {f.name: f for f in conn.fields(flow_tag)}
-box = {f.name: f for f in conn.fields(ff['_state$volatile'].ref_tag)}
-value = box['value'].value   # field's `value` is the literal "true"/"42"/…
+```bash
+heapstream stateflow <pkg> <flow_tag>     # → box tag (java.lang.Boolean, …)
+heapstream fields    <pkg> <box_tag>      # `value` holds the literal "true"/"42"/…
 ```
 
 ## SharedFlow vs StateFlow

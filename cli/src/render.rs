@@ -7,7 +7,9 @@ use std::collections::HashMap;
 
 pub mod c {
     pub const RED: &str = "\x1b[91m";
+    pub const GREEN: &str = "\x1b[92m";
     pub const YELLOW: &str = "\x1b[93m";
+    pub const BLUE: &str = "\x1b[94m";
     pub const CYAN: &str = "\x1b[96m";
     pub const DIM: &str = "\x1b[2m";
     pub const BOLD: &str = "\x1b[1m";

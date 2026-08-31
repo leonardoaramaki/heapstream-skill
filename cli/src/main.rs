@@ -1,12 +1,16 @@
-//! heapstream — Rust CLI for the JVMTI allocation-streaming agent.
+//! heapstream — the CLI driver for the JVMTI heap-inspection agent.
 //!
-//! Port of heapstream.py's `allocs` command with a ratatui live view.
-//! The Python CLI remains the driver for the one-shot inspection commands
-//! (classes/instances/fields/retainers/hilt-tree/snapshot).
+//! Attach lifecycle (push / attach-agent / port forward), realtime
+//! allocation streaming with a ratatui live view, one-shot heap queries
+//! (classes/instances/fields/retainers/…), generic Kotlin/JVM drill helpers,
+//! per-class heap snapshots, and the live Hilt component-tree dump.
 
 mod adb;
 mod agent;
+mod commands;
+mod hilt;
 mod render;
+mod snapshot;
 mod stats;
 mod tui;
 
@@ -27,6 +31,23 @@ struct Cli {
     command: Cmd,
 }
 
+#[derive(clap::Args)]
+struct Target {
+    /// Android package name
+    package: String,
+    /// Local TCP port for adb forward
+    #[arg(long, default_value_t = DEFAULT_PORT)]
+    port: u16,
+}
+
+#[derive(clap::Args)]
+struct TagArgs {
+    #[command(flatten)]
+    target: Target,
+    /// Heap tag of the object
+    tag: u64,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Stream object allocations in realtime (JVMTI VMObjectAlloc).
@@ -35,6 +56,123 @@ enum Cmd {
     /// aggregate. While streaming, ART leaves its fast-path allocators, so
     /// expect the app to slow down — scope with --prefix and/or --sample.
     Allocs(AllocsArgs),
+    /// Build the JVMTI agent .so (requires Rust toolchain + Android NDK)
+    Build {
+        #[arg(long, value_parser = ["arm64-v8a", "armeabi-v7a", "x86_64"])]
+        abi: Option<String>,
+    },
+    /// Attach and open an interactive raw-protocol session
+    Attach(Target),
+    /// Attach, ping the agent, detach
+    Ping(Target),
+    /// List loaded classes
+    Classes {
+        #[command(flatten)]
+        target: Target,
+        /// Only classes whose FQCN starts with this prefix
+        #[arg(long)]
+        prefix: Option<String>,
+    },
+    /// List instances of a class (tags + sizes; totals cover the whole heap)
+    Instances {
+        #[command(flatten)]
+        target: Target,
+        /// Fully qualified class name
+        fqcn: String,
+        #[arg(long, default_value_t = 1000)]
+        limit: u64,
+    },
+    /// Inspect fields of a tagged object
+    Fields(TagArgs),
+    /// Static fields of a tagged object's class (works on Kotlin `object`s)
+    Statics(TagArgs),
+    /// Resolve a String object's value
+    String(TagArgs),
+    /// List instance methods callable on a tagged object
+    Methods(TagArgs),
+    /// Invoke a no-arg method on a tagged object
+    Invoke {
+        #[command(flatten)]
+        target: Target,
+        tag: u64,
+        /// Method name (no-arg methods only)
+        method: String,
+    },
+    /// FQCN of a tagged object
+    ClassOf(TagArgs),
+    /// One-hop retainers of a tagged object (tags referrers for drilling)
+    Retainers {
+        #[command(flatten)]
+        target: Target,
+        tag: u64,
+        #[arg(long, default_value_t = 100)]
+        limit: u64,
+    },
+    /// Read List/Iterable elements via iterator() (tag per element)
+    ListElements(TagArgs),
+    /// Walk a LinkedHashMap's entries in insertion order (key/value tags)
+    MapEntries(TagArgs),
+    /// Deref a MutableStateFlow's current value (tag + class, string payloads printed)
+    Stateflow(TagArgs),
+    /// Read a kotlinx.serialization JsonElement as text
+    JsonElement(TagArgs),
+    /// Dump the live Hilt component/module/binding tree
+    HiltTree {
+        #[command(flatten)]
+        target: Target,
+        /// Bound the class scan by FQCN prefix (strongly recommended)
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Max bindings listed per (component, state) group
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+        /// Max live instances dumped per component class
+        #[arg(long, default_value_t = 10)]
+        max_instances: u64,
+    },
+    /// Capture/list/diff per-class heap snapshots
+    Snapshot {
+        #[command(subcommand)]
+        cmd: SnapshotCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SnapshotCmd {
+    /// Capture a heap snapshot (count, bytes per FQCN)
+    Save {
+        #[command(flatten)]
+        target: Target,
+        /// Snapshot name (e.g. 'before', 'after-login')
+        name: String,
+        /// Only snapshot classes whose FQCN starts with this prefix (faster)
+        #[arg(long)]
+        prefix: Option<String>,
+    },
+    /// List saved snapshots
+    List {
+        /// Show snapshots for a specific package (omit for all packages)
+        package: Option<String>,
+    },
+    /// Compare two snapshots; show what grew/shrank/appeared
+    Diff {
+        package: String,
+        before: String,
+        after: String,
+        #[arg(long, default_value_t = 30)]
+        top: usize,
+        /// Sort by byte delta instead of count delta
+        #[arg(long)]
+        by_bytes: bool,
+        /// Hide rows where |Δcount| is below this
+        #[arg(long, default_value_t = 1)]
+        min_delta: i64,
+        /// Regex; only show FQCNs that match
+        #[arg(long)]
+        filter: Option<String>,
+        #[arg(long, value_parser = ["table", "json"], default_value = "table")]
+        format: String,
+    },
 }
 
 #[derive(clap::Args)]
@@ -119,9 +257,67 @@ pub struct Shared {
 
 fn main() {
     let cli = Cli::parse();
-    let result = match cli.command {
-        Cmd::Allocs(args) => cmd_allocs(args),
-    };
+    let needs_device = !matches!(
+        cli.command,
+        Cmd::Build { .. } | Cmd::Snapshot { cmd: SnapshotCmd::List { .. } | SnapshotCmd::Diff { .. } }
+    );
+    let result = (|| -> Result<()> {
+        if needs_device {
+            adb::check_device()?;
+        }
+        match cli.command {
+            Cmd::Allocs(args) => cmd_allocs(args),
+            Cmd::Build { abi } => commands::cmd_build(abi.as_deref()),
+            Cmd::Attach(t) => commands::cmd_attach(&t.package, t.port),
+            Cmd::Ping(t) => commands::cmd_ping(&t.package, t.port),
+            Cmd::Classes { target: t, prefix } => {
+                commands::cmd_classes(&t.package, t.port, prefix.as_deref())
+            }
+            Cmd::Instances { target: t, fqcn, limit } => {
+                commands::cmd_instances(&t.package, t.port, &fqcn, limit)
+            }
+            Cmd::Fields(a) => commands::cmd_fields(&a.target.package, a.target.port, a.tag),
+            Cmd::Statics(a) => commands::cmd_statics(&a.target.package, a.target.port, a.tag),
+            Cmd::String(a) => commands::cmd_string(&a.target.package, a.target.port, a.tag),
+            Cmd::Methods(a) => commands::cmd_methods(&a.target.package, a.target.port, a.tag),
+            Cmd::Invoke { target: t, tag, method } => {
+                commands::cmd_invoke(&t.package, t.port, tag, &method)
+            }
+            Cmd::ClassOf(a) => commands::cmd_class_of(&a.target.package, a.target.port, a.tag),
+            Cmd::Retainers { target: t, tag, limit } => {
+                commands::cmd_retainers(&t.package, t.port, tag, limit)
+            }
+            Cmd::ListElements(a) => {
+                commands::cmd_list_elements(&a.target.package, a.target.port, a.tag)
+            }
+            Cmd::MapEntries(a) => commands::cmd_map_entries(&a.target.package, a.target.port, a.tag),
+            Cmd::Stateflow(a) => commands::cmd_stateflow(&a.target.package, a.target.port, a.tag),
+            Cmd::JsonElement(a) => {
+                commands::cmd_json_element(&a.target.package, a.target.port, a.tag)
+            }
+            Cmd::HiltTree { target: t, prefix, top, max_instances } => {
+                hilt::cmd_hilt_tree(&t.package, t.port, prefix.as_deref(), top, max_instances)
+            }
+            Cmd::Snapshot { cmd } => match cmd {
+                SnapshotCmd::Save { target: t, name, prefix } => {
+                    snapshot::cmd_save(&t.package, t.port, &name, prefix.as_deref())
+                }
+                SnapshotCmd::List { package } => snapshot::cmd_list(package.as_deref()),
+                SnapshotCmd::Diff { package, before, after, top, by_bytes, min_delta, filter, format } => {
+                    snapshot::cmd_diff(snapshot::DiffArgs {
+                        package: &package,
+                        before: &before,
+                        after: &after,
+                        top,
+                        by_bytes,
+                        min_delta,
+                        filter: filter.as_deref(),
+                        json: format == "json",
+                    })
+                }
+            },
+        }
+    })();
     if let Err(e) = result {
         eprintln!("{}{}{}", c::RED, e, c::RESET);
         std::process::exit(1);
@@ -196,8 +392,6 @@ fn pump(
 // ── allocs command ─────────────────────────────────────────────
 
 fn cmd_allocs(args: AllocsArgs) -> Result<()> {
-    adb::check_device()?;
-
     let mut conn = AgentConnection::new(&args.package, args.port);
     conn.attach()?;
     if let Err(e) = conn.connect() {

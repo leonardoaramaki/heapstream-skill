@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+#
+# heapstream — bootstrap shim for the Rust CLI.
+#
+# Builds cli/ on first use (or when its sources are newer than the binary),
+# then execs the binary with all arguments. Requires cargo (rustup.rs) for
+# the one-time build; nothing else.
+set -euo pipefail
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+BIN="$DIR/cli/target/release/heapstream"
+
+needs_build() {
+    [ ! -x "$BIN" ] && return 0
+    [ -n "$(find "$DIR/cli/src" "$DIR/cli/Cargo.toml" -newer "$BIN" 2>/dev/null | head -1)" ]
+}
+
+if needs_build; then
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo "heapstream: cargo not found — install Rust (https://rustup.rs) to build the CLI" >&2
+        exit 1
+    fi
+    echo "heapstream: building the CLI (one-time)..." >&2
+    cargo build --release --quiet --manifest-path "$DIR/cli/Cargo.toml"
+fi
+
+exec "$BIN" "$@"

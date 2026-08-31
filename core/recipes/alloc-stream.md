@@ -48,24 +48,24 @@ live table; `q` quits, `s` cycles the sort. Without textual (or with
 
 ```bash
 # Everything, live, one line per allocation; Ctrl-C for the aggregate table
-python3 <skill>/heapstream.py allocs <pkg>
+<skill>/heapstream allocs <pkg>
 
 # Only your classes, for exactly 10 seconds
-python3 <skill>/heapstream.py allocs <pkg> --prefix com.example --duration 10
+<skill>/heapstream allocs <pkg> --prefix com.example --duration 10
 
 # Several packages, minus a noisy SDK — both filtered inside the agent,
 # so excluded events never cross the socket. Flags repeat.
-python3 <skill>/heapstream.py allocs <pkg> \
+<skill>/heapstream allocs <pkg> \
     --prefix com.example --prefix com.example2 --exclude io.noisy.sdk
 
 # htop-style live per-class table, refreshed every second.
 # Sorted by current allocations/sec by default, so what's hot *now* is on
 # top regardless of cumulative totals.
-python3 <skill>/heapstream.py allocs <pkg> --summary --interval 1 --top 30
+<skill>/heapstream allocs <pkg> --summary --interval 1 --top 30
 
 # Spot runaway growth: rank by acceleration against each class's own
 # trailing average. ▲ ×3.2 (red) = sustained ≥2× spike; ↑/↓ = mild trend.
-python3 <skill>/heapstream.py allocs <pkg> --summary --sort growth
+<skill>/heapstream allocs <pkg> --summary --sort growth
 ```
 
 The live table repaints in place (no clear-screen flicker), sorts on
@@ -77,16 +77,16 @@ baselines form.
 ```bash
 
 # Heavy screen: sample 1 in 50 allocations
-python3 <skill>/heapstream.py allocs <pkg> --sample 50
+<skill>/heapstream allocs <pkg> --sample 50
 
 # Machine-readable: one JSON object per event + final summary object
-python3 <skill>/heapstream.py allocs <pkg> --format jsonl --duration 5
+<skill>/heapstream allocs <pkg> --format jsonl --duration 5
 
 # "Where do these objects come from?" — capture the allocating call stack
 # (up to N frames, default 12) for every streamed event. The final report
 # aggregates identical stacks into a "Top allocation sites" ranking.
 # Costly per event: always pair with a narrow --prefix.
-python3 <skill>/heapstream.py allocs <pkg> \
+<skill>/heapstream allocs <pkg> \
     --prefix com.example.SuspectClass --stacks 16 --duration 20
 ```
 
@@ -125,29 +125,17 @@ post-mortem.
 | "Rough allocation rate of this screen?" | `--sample 100 --duration 10`; multiply the `seen` count out. |
 | "Feed a script/agent" | `--format jsonl` and parse line-by-line. |
 
-## Python API
+## Scripting
 
-```python
-from heapstream import AgentConnection, AllocEvent
-
-conn.alloc_stream_start(prefix='com.example', sample=1)
-try:
-    for ev in conn.alloc_events(tick=0.5):   # yields None on idle ticks
-        if ev is None:
-            continue                          # chance to check deadlines
-        print(ev.size, ev.fqcn, ev.thread)
-        if some_condition:
-            break
-finally:
-    tail, end = conn.alloc_stream_stop()      # drains stream to END
-    # end == "END <sent> dropped=<n> seen=<n>"
-```
+Use `--format jsonl`: one JSON object per event (`{"size", "class", "thread",
+"stack"?}`), `{"mem": {...}}` objects when the memory report changes, and a
+final `{"summary": {...}}` with per-class totals, drop accounting, memory, and
+(with `--stacks`) the top allocation sites.
 
 Notes:
 
-- `alloc_events()` is a generator; breaking out of it is fine, but always
-  follow up with `alloc_stream_stop()` — it sends `ALLOC_STOP` and consumes
-  the remaining buffered lines so the connection is usable again.
+- Ctrl-C / `--duration` sends `ALLOC_STOP` and drains the stream to its END
+  marker, so the aggregate accounts for every buffered event.
 - Only one stream can be active per process at a time (`ERR allocation
   stream already active`).
 - Tags are **not** assigned to streamed allocations (tagging every allocation

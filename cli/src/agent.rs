@@ -378,3 +378,177 @@ pub fn alloc_stream_cmd(
     }
     Ok(cmd)
 }
+
+// ── typed one-shot queries (Phase 1/2 commands) ────────────────
+
+#[derive(Debug, Clone)]
+pub struct FieldInfo {
+    pub name: String,
+    pub typ: String,
+    pub value: String,
+    /// Parsed from a value of the form "tag=N ..." — the referenced object.
+    pub ref_tag: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MethodInfo {
+    pub name: String,
+    pub signature: String,
+    pub modifiers: u32,
+    pub declaring_class: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Retainer {
+    pub kind: String,
+    pub referrer_tag: u64,
+    #[allow(dead_code)]
+    pub referrer_class_tag: u64,
+}
+
+impl Retainer {
+    pub fn is_root(&self) -> bool {
+        self.kind.starts_with("ROOT_")
+    }
+}
+
+fn parse_ref_tag(value: &str) -> Option<u64> {
+    let rest = value.strip_prefix("tag=")?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// Extract "name=<u64>" from an END line.
+pub fn end_field(end: &str, name: &str) -> Option<u64> {
+    end.split_whitespace()
+        .find_map(|t| t.strip_prefix(&format!("{name}=")))
+        .and_then(|v| v.parse().ok())
+}
+
+impl AgentConnection {
+    /// Send a command that returns multiple lines terminated by "END …" or
+    /// "ERR …". Returns (data_lines, end_line); ERR is surfaced as an error.
+    pub fn send_command_multiline(&mut self, cmd: &str) -> Result<(Vec<String>, String)> {
+        self.send_line(cmd)?;
+        let mut lines = Vec::new();
+        loop {
+            let line = self.recv_line()?;
+            if line.starts_with("END") {
+                return Ok((lines, line));
+            }
+            if line.starts_with("ERR") {
+                bail!(line);
+            }
+            lines.push(line);
+        }
+    }
+
+    fn expect_ok(&mut self, cmd: &str) -> Result<String> {
+        let resp = self.send_command(cmd)?;
+        match resp.strip_prefix("OK ") {
+            Some(payload) => Ok(payload.to_string()),
+            None => bail!(resp),
+        }
+    }
+
+    pub fn capabilities(&mut self) -> Result<String> {
+        self.send_command("CAPS")
+    }
+
+    pub fn list_classes(&mut self, prefix: Option<&str>) -> Result<Vec<String>> {
+        let cmd = match prefix {
+            Some(p) => format!("LIST_CLASSES {p}"),
+            None => "LIST_CLASSES".to_string(),
+        };
+        Ok(self.send_command_multiline(&cmd)?.0)
+    }
+
+    /// Returns (tagged_instances as (tag, size), total_count, total_bytes).
+    /// Totals reflect ALL instances on the heap; the list is capped at `limit`.
+    pub fn instances(&mut self, fqcn: &str, limit: u64) -> Result<(Vec<(u64, u64)>, u64, u64)> {
+        let (lines, end) = self.send_command_multiline(&format!("INSTANCES {fqcn} {limit}"))?;
+        let rows: Vec<(u64, u64)> = lines
+            .iter()
+            .filter_map(|l| {
+                let mut it = l.split_whitespace();
+                Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+            })
+            .collect();
+        let total = end_field(&end, "total").unwrap_or(rows.len() as u64);
+        let total_bytes =
+            end_field(&end, "total_bytes").unwrap_or_else(|| rows.iter().map(|r| r.1).sum());
+        Ok((rows, total, total_bytes))
+    }
+
+    fn parse_field_lines(lines: Vec<String>) -> Vec<FieldInfo> {
+        lines
+            .into_iter()
+            .filter_map(|l| {
+                let mut it = l.splitn(3, '\t');
+                let name = it.next()?.to_string();
+                let typ = it.next()?.to_string();
+                let value = it.next()?.to_string();
+                let ref_tag = parse_ref_tag(&value);
+                Some(FieldInfo { name, typ, value, ref_tag })
+            })
+            .collect()
+    }
+
+    pub fn fields(&mut self, tag: u64) -> Result<Vec<FieldInfo>> {
+        let (lines, _) = self.send_command_multiline(&format!("FIELDS {tag}"))?;
+        Ok(Self::parse_field_lines(lines))
+    }
+
+    pub fn statics(&mut self, tag: u64) -> Result<Vec<FieldInfo>> {
+        let (lines, _) = self.send_command_multiline(&format!("STATICS {tag}"))?;
+        Ok(Self::parse_field_lines(lines))
+    }
+
+    pub fn string(&mut self, tag: u64) -> Result<String> {
+        self.expect_ok(&format!("STRING {tag}"))
+    }
+
+    pub fn methods(&mut self, tag: u64) -> Result<Vec<MethodInfo>> {
+        let (lines, _) = self.send_command_multiline(&format!("METHODS {tag}"))?;
+        Ok(lines
+            .into_iter()
+            .filter_map(|l| {
+                let mut it = l.splitn(4, '\t');
+                Some(MethodInfo {
+                    name: it.next()?.to_string(),
+                    signature: it.next()?.to_string(),
+                    modifiers: u32::from_str_radix(it.next()?, 16).ok()?,
+                    declaring_class: it.next()?.to_string(),
+                })
+            })
+            .collect())
+    }
+
+    /// Invoke a no-arg method on a tagged object. Returns the OK payload.
+    pub fn invoke(&mut self, tag: u64, method: &str) -> Result<String> {
+        self.expect_ok(&format!("INVOKE {tag} {method}"))
+    }
+
+    pub fn class_of(&mut self, tag: u64) -> Result<String> {
+        self.expect_ok(&format!("CLASS_OF {tag}"))
+    }
+
+    /// One-hop retainers of a tagged object. Untagged referrers get tagged in
+    /// the process so the caller can drill into them. Returns (rows, total).
+    pub fn retainers(&mut self, tag: u64, limit: u64) -> Result<(Vec<Retainer>, u64)> {
+        let (lines, end) = self.send_command_multiline(&format!("RETAINERS {tag} {limit}"))?;
+        let rows: Vec<Retainer> = lines
+            .iter()
+            .filter_map(|l| {
+                let mut it = l.split('\t');
+                Some(Retainer {
+                    kind: it.next()?.to_string(),
+                    referrer_tag: it.next()?.parse().ok()?,
+                    referrer_class_tag: it.next()?.parse().ok()?,
+                })
+            })
+            .collect();
+        let total = end_field(&end, "total").unwrap_or(rows.len() as u64);
+        Ok((rows, total))
+    }
+}

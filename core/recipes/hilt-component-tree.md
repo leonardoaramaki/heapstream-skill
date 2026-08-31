@@ -13,7 +13,7 @@ Use when the user asks any of:
 ## TL;DR
 
 ```bash
-python3 <skill>/heapstream.py hilt-tree <package> --prefix <your.app.package>
+<skill>/heapstream hilt-tree <package> --prefix <your.app.package>
 ```
 
 prints, for every live `*CImpl`:
@@ -46,15 +46,15 @@ parent → child order inside `SingletonC`.
 
 ### 1 — Discover live components
 
-The CLI subcommand does this for you, but the underlying logic:
+The CLI subcommand does this for you, but the underlying logic: list loaded
+classes bounded by the app prefix, keep those containing `_HiltComponents_`
+whose inner name ends in `<Scope>Impl`, and bucket by scope.
 
-```python
-from core.lib import find_hilt_components, HILT_SCOPES
-components_by_scope = find_hilt_components(conn, prefix='com.example')
-# {'SingletonC': ['…$SingletonCImpl'], 'ActivityRetainedC': [...], ...}
+```bash
+heapstream classes <pkg> --prefix com.example | grep _HiltComponents_
 ```
 
-For each FQCN, `conn.instances(fqcn)` gives the live instance tags + counts.
+For each FQCN, `heapstream instances <pkg> <fqcn>` gives the live tags + counts.
 The count itself is a sanity check: typically 1 `SingletonCImpl`, N
 `ActivityCImpl` matching the activity back-stack, 0 `Fragment`/`Service`/`View`
 impls if nothing's been injected at those scopes yet.
@@ -68,9 +68,10 @@ don't need a module instance, so smaller scopes (`ActivityRetainedC`,
 `ActivityC`) often hold **zero modules** even though they have plenty of
 bindings.
 
-```python
-modules, bindings = walk_hilt_component(conn, component_tag)
-# modules: [(field_name, module_fqcn, module_tag), ...]
+```bash
+heapstream fields <pkg> <component_tag>
+# module fields: non-Provider types containing 'Module'
+# binding fields: type dagger.internal.Provider
 ```
 
 ### 3 — Classify each binding (the key insight)
@@ -87,13 +88,9 @@ runtime class tells you the scope + caching policy:
 | `MapFactory` / `SetFactory` | Multibinding aggregator | a contributors map/set |
 | `InstanceFactory` | `dagger.internal.InstanceFactory.create(x)` — fixed value | the value |
 
-```python
-b = read_provider(conn, field_name, ptag)   # → ProviderInfo
-b.state                                     # 'resolved' | 'unresolved' | 'raw'
-b.wrapper_class                             # DoubleCheck / SingleCheck / …
-b.instance_tag, b.instance_class            # when state == 'resolved'
-b.switch_id                                 # when state == 'unresolved' or 'raw' SwitchingProvider
-```
+`hilt-tree` classifies each Provider field into resolved / unresolved / raw
+by reading the wrapper's `instance` and `provider` slots (`heapstream
+class-of` + `fields` per provider, done in-process by the CLI).
 
 ### 4 — Map back to a real-world owner (Activity/Fragment scopes)
 
@@ -104,7 +101,7 @@ Climb retainers from the CImpl. Hilt holds each child component through a
 ActivityCImpl   ← FIELD ←   ActivityComponentManager   ← FIELD ←   <YourActivity>
 ```
 
-`find_scope_owner(conn, component_tag)` does the climb, skipping over
+`hilt-tree` does the climb automatically (via `retainers`), skipping over
 `dagger.*`, `_HiltComponents_*`, `java.util.*`, and `androidx.lifecycle.ViewModel*`
 transit nodes.
 
@@ -115,14 +112,9 @@ transit nodes.
 `DoubleCheck` and `SingleCheck` initialise their `instance` field to a shared
 `java.lang.Object` sentinel meaning "not yet computed." A naive
 "`instance != null` ⇒ resolved" check will treat every wrapped-but-deferred
-binding as resolved. The reliable check is:
-
-```python
-inst_class = conn.class_of(inst_field.ref_tag)
-is_resolved = (inst_class != 'java.lang.Object')
-```
-
-`read_provider` in `core/lib.py` handles this — don't reinvent it.
+binding as resolved. The reliable check: `class-of` the `instance` slot —
+a non-null instance whose class is literally `java.lang.Object` is the
+sentinel, i.e. unresolved. `hilt-tree` handles this — don't reinvent it.
 
 ### Once resolved, the Factory is gone
 
@@ -163,7 +155,7 @@ fields.
 ## Worked example
 
 ```
-$ python3 <skill>/heapstream.py hilt-tree com.example.myapp --prefix com.example
+$ <skill>/heapstream hilt-tree com.example.myapp --prefix com.example
 
 ==============================================================================
   SingletonC — tag 304
