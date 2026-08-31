@@ -14,7 +14,7 @@ mod snapshot;
 mod stats;
 mod tui;
 
-use agent::{alloc_stream_cmd, parse_alloc_line, parse_mem_line, AgentConnection, AllocEvent, DEFAULT_PORT};
+use agent::{alloc_stream_cmd, parse_alloc_line, parse_mem_line, AgentConnection, AllocEvent, MemSample, DEFAULT_PORT};
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use render::c;
@@ -245,7 +245,7 @@ enum FormatArg {
 /// State shared between the socket pump and the renderer.
 pub struct Shared {
     pub stats: Stats,
-    pub last_mem: Option<(u64, u64, u64)>,
+    pub last_mem: Option<MemSample>,
     /// anon+swap kB at stream start, for the Δ in memory reports.
     pub mem_baseline: Option<u64>,
     /// Stream start, the x-origin of the memory chart.
@@ -253,6 +253,9 @@ pub struct Shared {
     /// (elapsed seconds, anon+swap MiB) per agent MEM report (~1/s) — the
     /// realtime memory chart's data. Capped so day-long streams stay light.
     pub mem_history: Vec<(f64, f64)>,
+    /// (elapsed seconds, java+native heap MiB) — the chart's second line;
+    /// empty when the agent doesn't report the heap split.
+    pub heap_history: Vec<(f64, f64)>,
     /// Set when the agent connection dies mid-stream (app crashed / was
     /// killed / quit) — triggers the post-mortem summary.
     pub stream_died: Option<String>,
@@ -367,17 +370,23 @@ fn pump(
                 if let Some(mem) = parse_mem_line(&line) {
                     let mut s = shared.lock().unwrap();
                     if s.mem_baseline.is_none() {
-                        s.mem_baseline = Some(mem.0 + mem.1);
+                        s.mem_baseline = Some(mem.anon_kb + mem.swap_kb);
                     }
                     s.last_mem = Some(mem);
                     let elapsed = s.start.elapsed().as_secs_f64();
-                    let used_mib = (mem.0 + mem.1) as f64 / 1024.0;
-                    s.mem_history.push((elapsed, used_mib));
-                    const MEM_HISTORY_CAP: usize = 14_400; // ~4h at 1/s
-                    if s.mem_history.len() > MEM_HISTORY_CAP {
-                        let drop = s.mem_history.len() - MEM_HISTORY_CAP;
-                        s.mem_history.drain(..drop);
+                    s.mem_history.push((elapsed, (mem.anon_kb + mem.swap_kb) as f64 / 1024.0));
+                    if let Some(heap_kb) = mem.heap_kb() {
+                        s.heap_history.push((elapsed, heap_kb as f64 / 1024.0));
                     }
+                    const MEM_HISTORY_CAP: usize = 14_400; // ~4h at 1/s
+                    fn cap(hist: &mut Vec<(f64, f64)>) {
+                        if hist.len() > MEM_HISTORY_CAP {
+                            let drop = hist.len() - MEM_HISTORY_CAP;
+                            hist.drain(..drop);
+                        }
+                    }
+                    cap(&mut s.mem_history);
+                    cap(&mut s.heap_history);
                 } else if let Some(ev) = parse_alloc_line(&line) {
                     shared.lock().unwrap().stats.record(&ev);
                     on_event(&ev, shared);
@@ -477,6 +486,7 @@ fn cmd_allocs(args: AllocsArgs) -> Result<()> {
         mem_baseline: None,
         start,
         mem_history: Vec::new(),
+        heap_history: Vec::new(),
         stream_died: None,
         end_line: None,
     }));
@@ -507,7 +517,7 @@ fn cmd_allocs(args: AllocsArgs) -> Result<()> {
         conn = handle.join().expect("pump thread panicked");
         tui_res?;
     } else if jsonl {
-        let mut last_mem_emitted: Option<(u64, u64, u64)> = None;
+        let mut last_mem_emitted: Option<MemSample> = None;
         let stdout = std::io::stdout();
         pump(
             &mut conn,
@@ -528,15 +538,17 @@ fn cmd_allocs(args: AllocsArgs) -> Result<()> {
                 let mem = sh.lock().unwrap().last_mem;
                 if mem.is_some() && mem != last_mem_emitted {
                     last_mem_emitted = mem;
-                    let (anon, swap, total) = mem.unwrap();
+                    let m = mem.unwrap();
+                    let mut obj = serde_json::json!({"mem": {
+                        "rss_anon_kb": m.anon_kb, "swap_kb": m.swap_kb,
+                        "mem_total_kb": m.total_kb,
+                    }});
+                    if let (Some(java), Some(native)) = (m.java_kb, m.native_kb) {
+                        obj["mem"]["java_heap_kb"] = serde_json::json!(java);
+                        obj["mem"]["native_heap_kb"] = serde_json::json!(native);
+                    }
                     let mut out = stdout.lock();
-                    let _ = writeln!(
-                        out,
-                        "{}",
-                        serde_json::json!({"mem": {
-                            "rss_anon_kb": anon, "swap_kb": swap, "mem_total_kb": total,
-                        }})
-                    );
+                    let _ = writeln!(out, "{obj}");
                 }
             },
         );
@@ -660,11 +672,15 @@ fn cmd_allocs(args: AllocsArgs) -> Result<()> {
                 (k.to_string(), serde_json::json!({"count": v.count, "bytes": v.bytes}))
             }).collect::<serde_json::Map<_, _>>(),
         });
-        if let Some((anon, swap, total)) = s.last_mem {
+        if let Some(m) = s.last_mem {
             summary["mem"] = serde_json::json!({
-                "rss_anon_kb": anon, "swap_kb": swap, "mem_total_kb": total,
+                "rss_anon_kb": m.anon_kb, "swap_kb": m.swap_kb, "mem_total_kb": m.total_kb,
                 "baseline_anon_swap_kb": s.mem_baseline,
             });
+            if let (Some(java), Some(native)) = (m.java_kb, m.native_kb) {
+                summary["mem"]["java_heap_kb"] = serde_json::json!(java);
+                summary["mem"]["native_heap_kb"] = serde_json::json!(native);
+            }
         }
         if let Some(died) = &s.stream_died {
             summary["stream_died"] = serde_json::json!(died);

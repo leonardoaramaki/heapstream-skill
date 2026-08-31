@@ -108,7 +108,7 @@ pub fn print_sites(sites: &HashMap<(String, Vec<String>), ClassAgg>, top: usize)
     }
 }
 
-pub fn mem_bar(mem: Option<(u64, u64, u64)>, baseline_kb: Option<u64>, width: usize) -> String {
+pub fn mem_bar(mem: Option<crate::agent::MemSample>, baseline_kb: Option<u64>, width: usize) -> String {
     match mem_status(mem, baseline_kb) {
         None => String::new(),
         Some((text, frac)) => {

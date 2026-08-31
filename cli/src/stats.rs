@@ -204,22 +204,51 @@ pub fn fmt_bytes(n: i64) -> String {
 }
 
 /// Format an agent MEM report as ("anon+swap X / Y (Z%)  Δ+N", fraction).
-/// `mem` is (rss_anon_kb, vm_swap_kb, mem_total_kb); `baseline_kb` is the
-/// anon+swap value at stream start, for the delta.
-pub fn mem_status(mem: Option<(u64, u64, u64)>, baseline_kb: Option<u64>) -> Option<(String, f64)> {
-    let (anon, swap, total) = mem?;
-    let used_kb = anon + swap;
-    let frac = if total > 0 { used_kb as f64 / total as f64 } else { 0.0 };
+/// `baseline_kb` is the anon+swap value at stream start, for the delta.
+pub fn mem_status(
+    mem: Option<crate::agent::MemSample>,
+    baseline_kb: Option<u64>,
+) -> Option<(String, f64)> {
+    let m = mem?;
+    let used_kb = m.anon_kb + m.swap_kb;
+    let frac = if m.total_kb > 0 { used_kb as f64 / m.total_kb as f64 } else { 0.0 };
     let mut text = format!(
         "anon+swap {} / {} ({:.1}%)",
         fmt_bytes((used_kb * 1024) as i64),
-        fmt_bytes((total * 1024) as i64),
+        fmt_bytes((m.total_kb * 1024) as i64),
         frac * 100.0
     );
     if let Some(base) = baseline_kb {
         let delta = (used_kb as i64 - base as i64) * 1024;
         text.push_str(&format!("  Δ{}{}", if delta >= 0 { "+" } else { "" }, fmt_bytes(delta)));
     }
+    if let (Some(java), Some(native)) = (m.java_kb, m.native_kb) {
+        text.push_str(&format!(
+            "  ·  heap {} (java {} + native {})",
+            fmt_bytes(((java + native) * 1024) as i64),
+            fmt_bytes((java * 1024) as i64),
+            fmt_bytes((native * 1024) as i64),
+        ));
+    }
+    Some((text, frac))
+}
+
+/// Gauge line: the app's total heap (managed + native) out of device RAM —
+/// ("heap X (java A + native B) / RAM Y (Z%)", fraction). None when the
+/// agent doesn't report the heap split (fall back to mem_status).
+pub fn heap_gauge(mem: Option<crate::agent::MemSample>) -> Option<(String, f64)> {
+    let m = mem?;
+    let (java, native) = (m.java_kb?, m.native_kb?);
+    let used_kb = java + native;
+    let frac = if m.total_kb > 0 { used_kb as f64 / m.total_kb as f64 } else { 0.0 };
+    let text = format!(
+        "heap {} (java {} + native {}) / RAM {} ({:.1}%)",
+        fmt_bytes((used_kb * 1024) as i64),
+        fmt_bytes((java * 1024) as i64),
+        fmt_bytes((native * 1024) as i64),
+        fmt_bytes((m.total_kb * 1024) as i64),
+        frac * 100.0
+    );
     Some((text, frac))
 }
 

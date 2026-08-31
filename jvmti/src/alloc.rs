@@ -23,7 +23,7 @@ use crate::jvmti::*;
 use crate::{commands::sig_to_readable, send_line};
 use jni_sys::{jclass, jlong, jobject, JNIEnv};
 use std::collections::VecDeque;
-use std::os::raw::c_int;
+use std::os::raw::{c_char, c_int};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -203,12 +203,79 @@ fn read_mem_stats() -> Option<(u64, u64, u64)> {
     Some((rss_anon, vm_swap, mem_total))
 }
 
-/// Send a "MEM <rss_anon_kb> <swap_kb> <mem_total_kb>" status line.
+/// The app's managed (ART) heap usage in kB: Runtime.totalMemory() -
+/// Runtime.freeMemory() via JNI. Resolved per call (1/s — negligible);
+/// local refs are dropped so the sampling loop never grows the ref table.
+fn read_java_heap_kb() -> Option<u64> {
+    unsafe {
+        let env = crate::get_jni_env();
+        if env.is_null() {
+            return None;
+        }
+        let runtime_class =
+            ((**env).FindClass.unwrap())(env, b"java/lang/Runtime\0".as_ptr() as *const c_char);
+        if runtime_class.is_null() {
+            ((**env).ExceptionClear.unwrap())(env);
+            return None;
+        }
+        let get_runtime = ((**env).GetStaticMethodID.unwrap())(
+            env,
+            runtime_class,
+            b"getRuntime\0".as_ptr() as *const c_char,
+            b"()Ljava/lang/Runtime;\0".as_ptr() as *const c_char,
+        );
+        let total_mid = ((**env).GetMethodID.unwrap())(
+            env,
+            runtime_class,
+            b"totalMemory\0".as_ptr() as *const c_char,
+            b"()J\0".as_ptr() as *const c_char,
+        );
+        let free_mid = ((**env).GetMethodID.unwrap())(
+            env,
+            runtime_class,
+            b"freeMemory\0".as_ptr() as *const c_char,
+            b"()J\0".as_ptr() as *const c_char,
+        );
+        if get_runtime.is_null() || total_mid.is_null() || free_mid.is_null() {
+            ((**env).ExceptionClear.unwrap())(env);
+            ((**env).DeleteLocalRef.unwrap())(env, runtime_class);
+            return None;
+        }
+        let runtime = ((**env).CallStaticObjectMethod.unwrap())(env, runtime_class, get_runtime);
+        if runtime.is_null() {
+            ((**env).ExceptionClear.unwrap())(env);
+            ((**env).DeleteLocalRef.unwrap())(env, runtime_class);
+            return None;
+        }
+        let total = ((**env).CallLongMethod.unwrap())(env, runtime, total_mid);
+        let free = ((**env).CallLongMethod.unwrap())(env, runtime, free_mid);
+        ((**env).DeleteLocalRef.unwrap())(env, runtime);
+        ((**env).DeleteLocalRef.unwrap())(env, runtime_class);
+        if ((**env).ExceptionCheck.unwrap())(env) != 0 {
+            ((**env).ExceptionClear.unwrap())(env);
+            return None;
+        }
+        Some(((total - free).max(0) as u64) / 1024)
+    }
+}
+
+/// The app's native (malloc) heap usage in kB, from bionic's mallinfo —
+/// the same source as android.os.Debug.getNativeHeapAllocatedSize().
+fn read_native_heap_kb() -> u64 {
+    let info = unsafe { libc::mallinfo() };
+    info.uordblks as u64 / 1024
+}
+
+/// Send a "MEM <rss_anon_kb> <swap_kb> <mem_total_kb> <java_heap_kb>
+/// <native_heap_kb>" status line. The last two fields are the app's heap
+/// split (managed + malloc); older clients ignore the extra tokens.
 /// Returns false when the client is gone.
 fn send_mem_line(fd: c_int) -> bool {
     match read_mem_stats() {
         Some((anon, swap, total)) => {
-            send_line(fd, &format!("MEM {} {} {}", anon, swap, total))
+            let java = read_java_heap_kb().unwrap_or(0);
+            let native = read_native_heap_kb();
+            send_line(fd, &format!("MEM {} {} {} {} {}", anon, swap, total, java, native))
         }
         None => true, // /proc not readable — just skip the status line
     }

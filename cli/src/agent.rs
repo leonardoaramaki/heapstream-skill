@@ -343,13 +343,38 @@ pub fn parse_alloc_line(line: &str) -> Option<AllocEvent> {
     Some(AllocEvent { size, fqcn, thread, stack })
 }
 
-/// "MEM <anon_kb> <swap_kb> <total_kb>" → (anon, swap, total) in kB.
-pub fn parse_mem_line(line: &str) -> Option<(u64, u64, u64)> {
+/// One agent MEM report. anon+swap is the OOM-relevant process footprint;
+/// java/native are the app's heap split (ART managed heap via Runtime,
+/// malloc heap via mallinfo) — absent when an older agent sent the line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemSample {
+    pub anon_kb: u64,
+    pub swap_kb: u64,
+    pub total_kb: u64,
+    pub java_kb: Option<u64>,
+    pub native_kb: Option<u64>,
+}
+
+impl MemSample {
+    /// Managed + native heap in kB, when the agent reports the split.
+    pub fn heap_kb(&self) -> Option<u64> {
+        Some(self.java_kb? + self.native_kb?)
+    }
+}
+
+/// "MEM <anon_kb> <swap_kb> <total_kb> [<java_kb> <native_kb>]".
+pub fn parse_mem_line(line: &str) -> Option<MemSample> {
     let mut it = line.split_whitespace();
     if it.next()? != "MEM" {
         return None;
     }
-    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+    Some(MemSample {
+        anon_kb: it.next()?.parse().ok()?,
+        swap_kb: it.next()?.parse().ok()?,
+        total_kb: it.next()?.parse().ok()?,
+        java_kb: it.next().and_then(|v| v.parse().ok()),
+        native_kb: it.next().and_then(|v| v.parse().ok()),
+    })
 }
 
 /// Build the ALLOC_STREAM command line the agent expects.

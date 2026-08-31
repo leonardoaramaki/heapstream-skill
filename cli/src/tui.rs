@@ -6,7 +6,7 @@
 //! chart, ↑/↓/PgUp/PgDn scroll (scroll position survives refreshes — the
 //! table renders from an offset we own, so repopulating never resets it).
 
-use crate::stats::{fmt_bytes, mem_status, sorted_rows, trend_of, Sort};
+use crate::stats::{fmt_bytes, heap_gauge, mem_status, sorted_rows, trend_of, Sort};
 use crate::Shared;
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyModifiers};
@@ -71,7 +71,9 @@ fn run_inner(
     let mut rows: Vec<RowView> = Vec::new();
     let mut totals = String::new();
     let mut mem: Option<(String, f64)> = None;
+    let mut heap: Option<(String, f64)> = None;
     let mut mem_points: Vec<(f64, f64)> = Vec::new();
+    let mut heap_points: Vec<(f64, f64)> = Vec::new();
     let mut show_chart = true;
     let mut scroll: usize = 0;
     let mut need_refresh = true;
@@ -105,7 +107,9 @@ fn run_inner(
                 s.stats.total_events as f64 / elapsed,
             );
             mem = mem_status(s.last_mem, s.mem_baseline);
+            heap = heap_gauge(s.last_mem);
             mem_points = s.mem_history.clone();
+            heap_points = s.heap_history.clone();
             rows = sorted_rows(&s.stats.agg, top, sort, Some(&rates))
                 .into_iter()
                 .map(|(fqcn, a)| {
@@ -148,7 +152,10 @@ fn run_inner(
                 totals_a,
             );
 
-            if let Some((text, frac)) = &mem {
+            // The gauge shows the app's total heap (managed + native) out of
+            // device RAM when the agent reports the split; otherwise it falls
+            // back to the anon+swap footprint.
+            if let Some((text, frac)) = heap.as_ref().or(mem.as_ref()) {
                 let color = if *frac >= 0.5 {
                     Color::Red
                 } else if *frac >= 0.25 {
@@ -166,7 +173,7 @@ fn run_inner(
             }
 
             if chart_h > 0 {
-                f.render_widget(mem_chart(&mem_points), chart_a);
+                f.render_widget(mem_chart(&mem_points, &heap_points), chart_a);
             }
 
             let header = Row::new(["Class", "Count", "Bytes", "Δ/s", "trend"])
@@ -243,14 +250,16 @@ fn run_inner(
     }
 }
 
-/// Realtime anon+swap chart: one braille line over the stream's lifetime,
-/// y-bounds hugging the observed range so ups AND downs stay visible even
+/// Realtime memory chart: anon+swap (cyan) and, when the agent reports it,
+/// java+native heap (magenta) over the stream's lifetime. Y-bounds hug the
+/// observed range across both series so ups AND downs stay visible even
 /// when the absolute footprint dwarfs the variation.
-fn mem_chart(points: &[(f64, f64)]) -> Chart<'_> {
+fn mem_chart<'a>(points: &'a [(f64, f64)], heap_points: &'a [(f64, f64)]) -> Chart<'a> {
     let (x0, x1) = (points.first().unwrap().0, points.last().unwrap().0.max(1.0));
-    let (mut y0, mut y1) = points.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &(_, y)| {
-        (lo.min(y), hi.max(y))
-    });
+    let (mut y0, mut y1) = points
+        .iter()
+        .chain(heap_points.iter())
+        .fold((f64::MAX, f64::MIN), |(lo, hi), &(_, y)| (lo.min(y), hi.max(y)));
     // Pad the range; a flat line still needs non-zero height to render.
     let pad = ((y1 - y0) * 0.1).max(1.0);
     y0 = (y0 - pad).max(0.0);
@@ -271,14 +280,27 @@ fn mem_chart(points: &[(f64, f64)]) -> Chart<'_> {
         Span::styled(format!("{y1:.0} MiB"), Style::new().dim()),
     ];
 
-    let dataset = Dataset::default()
+    let mut datasets = vec![Dataset::default()
         .name("anon+swap")
         .marker(Marker::Braille)
         .graph_type(GraphType::Line)
         .style(Style::new().fg(Color::Cyan))
-        .data(points);
+        .data(points)];
+    if heap_points.len() >= 2 {
+        datasets.push(
+            Dataset::default()
+                .name("heap (java+native)")
+                .marker(Marker::Braille)
+                .graph_type(GraphType::Line)
+                .style(Style::new().fg(Color::Magenta))
+                .data(heap_points),
+        );
+    }
 
-    Chart::new(vec![dataset])
+    Chart::new(datasets)
+        // Default legend constraints hide it at this chart height; allow up
+        // to half the area so the series names always show.
+        .hidden_legend_constraints((Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)))
         .x_axis(
             Axis::default()
                 .bounds([x0, x1])
