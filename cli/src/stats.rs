@@ -222,13 +222,21 @@ pub fn mem_status(
         let delta = (used_kb as i64 - base as i64) * 1024;
         text.push_str(&format!("  Δ{}{}", if delta >= 0 { "+" } else { "" }, fmt_bytes(delta)));
     }
-    if let (Some(java), Some(native)) = (m.java_kb, m.native_kb) {
-        text.push_str(&format!(
+    match (m.java_kb, m.native_kb, m.java_limit_kb) {
+        (Some(java), Some(native), Some(limit)) => text.push_str(&format!(
+            "  ·  java heap {} / {} limit ({:.1}%)  ·  native {}",
+            fmt_bytes((java * 1024) as i64),
+            fmt_bytes((limit * 1024) as i64),
+            java as f64 / limit as f64 * 100.0,
+            fmt_bytes((native * 1024) as i64),
+        )),
+        (Some(java), Some(native), None) => text.push_str(&format!(
             "  ·  heap {} (java {} + native {})",
             fmt_bytes(((java + native) * 1024) as i64),
             fmt_bytes((java * 1024) as i64),
             fmt_bytes((native * 1024) as i64),
-        ));
+        )),
+        _ => {}
     }
     Some((text, frac))
 }
