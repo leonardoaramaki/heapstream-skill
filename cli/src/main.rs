@@ -547,6 +547,9 @@ fn cmd_allocs(args: AllocsArgs) -> Result<()> {
                         obj["mem"]["java_heap_kb"] = serde_json::json!(java);
                         obj["mem"]["native_heap_kb"] = serde_json::json!(native);
                     }
+                    if let Some(limit) = m.java_limit_kb {
+                        obj["mem"]["java_heap_limit_kb"] = serde_json::json!(limit);
+                    }
                     let mut out = stdout.lock();
                     let _ = writeln!(out, "{obj}");
                 }
@@ -680,6 +683,9 @@ fn cmd_allocs(args: AllocsArgs) -> Result<()> {
             if let (Some(java), Some(native)) = (m.java_kb, m.native_kb) {
                 summary["mem"]["java_heap_kb"] = serde_json::json!(java);
                 summary["mem"]["native_heap_kb"] = serde_json::json!(native);
+            }
+            if let Some(limit) = m.java_limit_kb {
+                summary["mem"]["java_heap_limit_kb"] = serde_json::json!(limit);
             }
         }
         if let Some(died) = &s.stream_died {

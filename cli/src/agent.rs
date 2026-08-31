@@ -353,6 +353,9 @@ pub struct MemSample {
     pub total_kb: u64,
     pub java_kb: Option<u64>,
     pub native_kb: Option<u64>,
+    /// The managed heap's effective ceiling (Runtime.maxMemory()):
+    /// dalvik.vm.heapgrowthlimit, or dalvik.vm.heapsize with largeHeap.
+    pub java_limit_kb: Option<u64>,
 }
 
 impl MemSample {
@@ -362,7 +365,8 @@ impl MemSample {
     }
 }
 
-/// "MEM <anon_kb> <swap_kb> <total_kb> [<java_kb> <native_kb>]".
+/// "MEM <anon_kb> <swap_kb> <total_kb> [<java_kb> <native_kb> [<java_limit_kb>]]".
+/// A zero java limit (agent couldn't resolve Runtime) parses as absent.
 pub fn parse_mem_line(line: &str) -> Option<MemSample> {
     let mut it = line.split_whitespace();
     if it.next()? != "MEM" {
@@ -374,6 +378,7 @@ pub fn parse_mem_line(line: &str) -> Option<MemSample> {
         total_kb: it.next()?.parse().ok()?,
         java_kb: it.next().and_then(|v| v.parse().ok()),
         native_kb: it.next().and_then(|v| v.parse().ok()),
+        java_limit_kb: it.next().and_then(|v| v.parse().ok()).filter(|&v| v > 0),
     })
 }
 

@@ -152,13 +152,14 @@ fn run_inner(
                 totals_a,
             );
 
-            // The gauge shows the app's total heap (managed + native) out of
-            // device RAM when the agent reports the split; otherwise it falls
-            // back to the anon+swap footprint.
+            // The gauge shows the managed heap's growth toward its effective
+            // limit (heapgrowthlimit / heapsize-with-largeHeap) when the agent
+            // reports it; otherwise it falls back to anon+swap out of RAM.
+            // Thresholds mark OOM proximity: ≥60% yellow, ≥80% red.
             if let Some((text, frac)) = heap.as_ref().or(mem.as_ref()) {
-                let color = if *frac >= 0.5 {
+                let color = if *frac >= 0.8 {
                     Color::Red
-                } else if *frac >= 0.25 {
+                } else if *frac >= 0.6 {
                     Color::Yellow
                 } else {
                     Color::Green

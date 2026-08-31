@@ -203,10 +203,14 @@ fn read_mem_stats() -> Option<(u64, u64, u64)> {
     Some((rss_anon, vm_swap, mem_total))
 }
 
-/// The app's managed (ART) heap usage in kB: Runtime.totalMemory() -
-/// Runtime.freeMemory() via JNI. Resolved per call (1/s — negligible);
-/// local refs are dropped so the sampling loop never grows the ref table.
-fn read_java_heap_kb() -> Option<u64> {
+/// The app's managed (ART) heap usage and ceiling in kB, via JNI:
+/// (totalMemory() - freeMemory(), maxMemory()). maxMemory() is the
+/// process's effective growth limit — dalvik.vm.heapgrowthlimit normally,
+/// dalvik.vm.heapsize when the app manifest sets android:largeHeap —
+/// i.e. the number OutOfMemoryError stacks quote as "growth limit".
+/// Resolved per call (1/s — negligible); local refs are dropped so the
+/// sampling loop never grows the ref table.
+fn read_java_heap_kb() -> Option<(u64, u64)> {
     unsafe {
         let env = crate::get_jni_env();
         if env.is_null() {
@@ -236,7 +240,13 @@ fn read_java_heap_kb() -> Option<u64> {
             b"freeMemory\0".as_ptr() as *const c_char,
             b"()J\0".as_ptr() as *const c_char,
         );
-        if get_runtime.is_null() || total_mid.is_null() || free_mid.is_null() {
+        let max_mid = ((**env).GetMethodID.unwrap())(
+            env,
+            runtime_class,
+            b"maxMemory\0".as_ptr() as *const c_char,
+            b"()J\0".as_ptr() as *const c_char,
+        );
+        if get_runtime.is_null() || total_mid.is_null() || free_mid.is_null() || max_mid.is_null() {
             ((**env).ExceptionClear.unwrap())(env);
             ((**env).DeleteLocalRef.unwrap())(env, runtime_class);
             return None;
@@ -249,13 +259,14 @@ fn read_java_heap_kb() -> Option<u64> {
         }
         let total = ((**env).CallLongMethod.unwrap())(env, runtime, total_mid);
         let free = ((**env).CallLongMethod.unwrap())(env, runtime, free_mid);
+        let max = ((**env).CallLongMethod.unwrap())(env, runtime, max_mid);
         ((**env).DeleteLocalRef.unwrap())(env, runtime);
         ((**env).DeleteLocalRef.unwrap())(env, runtime_class);
         if ((**env).ExceptionCheck.unwrap())(env) != 0 {
             ((**env).ExceptionClear.unwrap())(env);
             return None;
         }
-        Some(((total - free).max(0) as u64) / 1024)
+        Some((((total - free).max(0) as u64) / 1024, (max.max(0) as u64) / 1024))
     }
 }
 
@@ -267,15 +278,19 @@ fn read_native_heap_kb() -> u64 {
 }
 
 /// Send a "MEM <rss_anon_kb> <swap_kb> <mem_total_kb> <java_heap_kb>
-/// <native_heap_kb>" status line. The last two fields are the app's heap
-/// split (managed + malloc); older clients ignore the extra tokens.
+/// <native_heap_kb> <java_limit_kb>" status line. The extra fields are the
+/// app's heap split (managed + malloc) and the managed heap's effective
+/// growth limit; older clients ignore the extra tokens.
 /// Returns false when the client is gone.
 fn send_mem_line(fd: c_int) -> bool {
     match read_mem_stats() {
         Some((anon, swap, total)) => {
-            let java = read_java_heap_kb().unwrap_or(0);
+            let (java, java_limit) = read_java_heap_kb().unwrap_or((0, 0));
             let native = read_native_heap_kb();
-            send_line(fd, &format!("MEM {} {} {} {} {}", anon, swap, total, java, native))
+            send_line(
+                fd,
+                &format!("MEM {} {} {} {} {} {}", anon, swap, total, java, native, java_limit),
+            )
         }
         None => true, // /proc not readable — just skip the status line
     }

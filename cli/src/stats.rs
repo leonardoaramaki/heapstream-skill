@@ -233,22 +233,24 @@ pub fn mem_status(
     Some((text, frac))
 }
 
-/// Gauge line: the app's total heap (managed + native) out of device RAM —
-/// ("heap X (java A + native B) / RAM Y (Z%)", fraction). None when the
-/// agent doesn't report the heap split (fall back to mem_status).
+/// Gauge line: the managed heap's growth progress toward its effective
+/// ceiling — Runtime.maxMemory(), i.e. dalvik.vm.heapgrowthlimit or, with
+/// android:largeHeap, dalvik.vm.heapsize (the 256/512m tier). This is the
+/// limit OutOfMemoryError enforces, so the fraction is "distance to OOM".
+/// None when the agent doesn't report it (fall back to mem_status).
 pub fn heap_gauge(mem: Option<crate::agent::MemSample>) -> Option<(String, f64)> {
     let m = mem?;
-    let (java, native) = (m.java_kb?, m.native_kb?);
-    let used_kb = java + native;
-    let frac = if m.total_kb > 0 { used_kb as f64 / m.total_kb as f64 } else { 0.0 };
-    let text = format!(
-        "heap {} (java {} + native {}) / RAM {} ({:.1}%)",
-        fmt_bytes((used_kb * 1024) as i64),
+    let (java, limit) = (m.java_kb?, m.java_limit_kb?);
+    let frac = java as f64 / limit as f64;
+    let mut text = format!(
+        "java heap {} / {} limit ({:.1}%)",
         fmt_bytes((java * 1024) as i64),
-        fmt_bytes((native * 1024) as i64),
-        fmt_bytes((m.total_kb * 1024) as i64),
+        fmt_bytes((limit * 1024) as i64),
         frac * 100.0
     );
+    if let Some(native) = m.native_kb {
+        text.push_str(&format!("  ·  native {}", fmt_bytes((native * 1024) as i64)));
+    }
     Some((text, frac))
 }
 
