@@ -1,251 +1,215 @@
-# heapstream-skill
+# heapstream
 
-A Claude Code skill that gives the assistant fast, targeted access to the live
-heap of a running Android app via a JVMTI agent. Ask it questions like *"how
-many `MyService` objects are alive?"* or *"what's the current value of the
-`session.userId` `StateFlow`?"* and it walks the live heap to answer.
+**X-ray vision for a running Android app's memory.** Stream every allocation
+live, walk the heap object by object, diff what grew, and watch the managed
+heap march toward its OOM ceiling — with zero changes to your app.
 
-Project-agnostic: works with any debuggable Android app on API 26+. Layer your
-own per-project helpers on top via the extension pattern below.
+```
+allocations — 241,336 events, 24.4 MiB, 268 ev/s      sort=rate   ▲ = ≥2× own trailing rate
+java heap 105.2 MiB / 192.0 MiB limit (54.8%)  ·  native 43.5 MiB
+█████████████████████████████ 54.8% ░░░░░░░░░░░░░░░░░░░░░░░░░
+378 MiB ┤                                    ⡠⠔⠉⠉⠒⠤⡀        anon+swap ──
+        │⣀⣀⡠⠤⠔⠒⠒⠉⠉⠉⠒⠒⠤⠤⣀⣀⡠⠤⠔⠊⠉⠑⠒⠤⢄⣀⡠⠤⠒⠊⠁        ⠉⠒⠢⠤⣀     heap (java+native) ──
+128 MiB ┤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⢤⣀⣀⣀⡠⠤⠤⠤⠤⠤⠔⠒⠒⠒⠒⠒⠉⠉⠉⠉⠑⠒⠒⠢⠤⠤⠤⠤⠤⠤⠤⠤⠤
+        0:00                    7:30                    15:00
+Class                                              Count      Bytes     Δ/s  trend
+com.example.core.RowId                            89,758    1.4 MiB    3070  ▲ ×9.3
+java.util.LinkedHashMap$Entry                    238,268    7.3 MiB    4514  ▲ ×20.7
+com.example.ui.CellValueCellState                 24,303    1.1 MiB     923  ▲ ×2.3
+java.lang.String                                 271,214    8.3 MiB    5111  ↓
+ q  quit   s  sort   m  chart   ↑/↓  scroll
+```
 
-## How it works — and why your app needs no changes
+*The live TUI: allocation table with per-class rates and runaway-▲ flags, the
+managed heap's distance-to-OOM as a progress bar, and a realtime memory chart.*
 
-heapstream attaches a JVMTI (JVM Tool Interface) agent to your running app via
-`adb shell am attach-agent`. JVMTI is the same instrumentation API used by
-Android Studio's profiler and debuggers — it's part of ART, the Android
-runtime, on every device with API 26+.
+---
 
-**You add nothing to your app:**
+## Why
 
-- No Gradle dependency.
-- No SDK init in `Application.onCreate`.
-- No manifest entry, plugin, or build flag.
-- Nothing ships in your APK.
+`OutOfMemoryError` stacks tell you what died, not what was allocating.
+Heap dumps are minutes-later snapshots. heapstream sits **inside the running
+process** (a JVMTI agent — the same ART instrumentation API Android Studio's
+profiler uses) and answers the questions you actually have, live:
 
-The only requirement is that the build is **debuggable**
-(`android:debuggable="true"`, set automatically for any `debug` variant) or
-the device is rooted. JVMTI attach is blocked on release builds for the same
-reason debuggers are: ART refuses to expose its internals to instrumentation
-on production-signed apps.
+- *What's allocating right now, and how fast?*
+- *How close is the heap to the growth limit?*
+- *What grew during this flow?*
+- *Who is holding this object?*
+- *What's the current value of that `StateFlow`?*
 
-What happens when you run a query:
+Nothing ships in your APK: no Gradle dependency, no SDK init, no manifest
+entry. The agent attaches at runtime to any **debuggable** app (or any app on
+a rooted device) on **Android 8.0+ (API 26)**, and detaches its overhead the
+moment you stop.
 
-1. The `heapstream` CLI pushes `libheapstream.so` to the app's `code_cache`.
-2. `am attach-agent <pkg> <path>` tells ART to load the agent into the
-   running process. The agent opens a Unix socket; the CLI reaches it via
-   `adb forward`.
-3. Each command (`instances`, `fields`, `retainers`, …) maps to a JVMTI
-   primitive (`IterateThroughHeap`, `GetObjectsWithTags`, `GetFieldValue`,
-   `FollowReferences`). The agent sees exactly what the GC sees — every
-   reachable object with its real class, fields, and identity hash. No
-   bytecode rewriting, no sampling, no probes.
-4. The agent stays loaded for the lifetime of the process; subsequent queries
-   reuse the existing socket. When the process is killed, it's gone — no
-   persistent footprint on the device, nothing baked into your build.
-
-Because the agent loads at attach time, **the first query after launching the
-app is the first time anything related to heapstream runs inside your
-process** — your app behaves identically whether heapstream exists or not
-until you point a query at it.
-
-## Install
+## Quick start
 
 ```bash
-npx skills add github:leonardoaramaki/heapstream-skill
+git clone https://github.com/leonardoaramaki/heapstream-skill.git ~/.claude/skills/heapstream
+cd ~/.claude/skills/heapstream
+
+./heapstream allocs com.example.app --summary        # live allocation TUI
 ```
 
-That's the whole install. The native JVMTI agent (`libheapstream.so`) is
-fetched from the matching GitHub release on first attach — **no NDK setup
-required.** Prebuilts ship for `arm64-v8a`, `armeabi-v7a`, and `x86_64`, so
-both physical devices and the standard Android emulator are covered.
+That's the whole setup. `./heapstream` is a shim that builds the Rust CLI on
+first use (needs [cargo](https://rustup.rs) once); the native agent
+(`libheapstream.so`) is fetched from the matching GitHub release on first
+attach — prebuilts ship for `arm64-v8a`, `armeabi-v7a`, and `x86_64`. No NDK,
+no Python, no Java tooling. (`HEAPSTREAM_NO_DOWNLOAD=1` forces a local
+`./heapstream build` via the NDK instead.)
 
-Manual clone (equivalent):
+Installed as a **Claude Code skill**, it also works hands-free: ask *"why is
+my Activity leaking?"* or *"what grew during login?"* and the assistant drives
+these commands for you.
+
+## The commands
+
+One binary, three kinds of question:
+
+### 1. "What's allocating?" — the live stream
 
 ```bash
-git clone https://github.com/leonardoaramaki/heapstream-skill.git \
-  ~/.claude/skills/heapstream
+./heapstream allocs <pkg> --summary                  # live TUI (shown above)
+./heapstream allocs <pkg> --prefix com.example       # only your classes
+./heapstream allocs <pkg> --stacks --duration 20     # + allocation call stacks
+./heapstream allocs <pkg> --sample 50 --format jsonl # machine-readable
+./heapstream allocs <pkg> --summary --report run.md  # + Markdown report
 ```
 
-## Prerequisites at query time
+Every mode tracks the app's **anon RSS + swap** (the OOM-kill-relevant
+footprint) and its **managed-heap growth toward the limit ART actually
+enforces** — `dalvik.vm.heapgrowthlimit`, or `dalvik.vm.heapsize` when the
+manifest sets `android:largeHeap`. If the app dies mid-stream you get a
+post-mortem instead: last memory report plus the classes that were allocating
+hardest at the moment of death.
 
-- `adb` in `PATH` with a connected device or emulator.
-- The target app is **debuggable** (debug build) or the device is rooted —
-  JVMTI attach requires one of the two.
-- Android **8.0+ (API 26)** on the device.
+With `--report`, the run ends with a Markdown report whose charts render
+right on GitHub. Real output from a 20-second run while scrolling a list:
 
-(That's it. The CLI is a Rust binary built once on first use — cargo is the
-only tool requirement. No NDK, no Python, no Java/Kotlin install.)
+```mermaid
+xychart-beta
+    title "Memory (MiB) over elapsed seconds"
+    x-axis [0.0, 1.0, 2.0, 3.1, 4.2, 5.4, 6.5, 7.5, 8.5, 9.6, 10.6, 11.6, 12.6, 13.6, 14.7, 15.7, 16.7, 17.7, 18.8, 19.8]
+    y-axis "MiB" 0 --> 376
+    line [338.3, 339.0, 339.0, 339.0, 342.5, 347.7, 347.2, 347.2, 347.2, 347.3, 347.5, 347.5, 347.4, 347.4, 347.4, 347.6, 347.6, 347.6, 347.5, 347.5]
+    line [134.0, 134.4, 134.4, 134.4, 136.8, 144.2, 144.4, 144.4, 144.4, 144.6, 144.6, 144.6, 144.7, 144.7, 144.7, 144.9, 144.9, 144.9, 145.0, 145.0]
+    line [95.7, 95.7, 95.7, 95.7, 97.3, 102.7, 102.9, 102.9, 102.9, 103.1, 103.1, 103.1, 103.2, 103.2, 103.2, 103.4, 103.4, 103.4, 103.5, 103.5]
+    line [192.0, 192.0, 192.0, 192.0, 192.0, 192.0, 192.0, 192.0, 192.0, 192.0, 192.0, 192.0, 192.0, 192.0, 192.0, 192.0, 192.0, 192.0, 192.0, 192.0]
+```
 
-## How `libheapstream.so` gets there
+*Top to bottom: anon+swap footprint · java+native heap · managed heap · the
+192 MiB growth limit (the flat line the managed heap must not cross).*
 
-First time you query a device, the CLI looks for a cached
-`jvmti/build/<abi>/libheapstream.so`. If missing, it tries — in order:
+```mermaid
+pie showData
+    title Bytes by class (top 8)
+    "[Ljava/lang/Object;" : 497872
+    "[I" : 320688
+    "[C" : 283240
+    "RowId" : 226400
+    "[B" : 218520
+    "ArrayList" : 84216
+    "[J" : 77104
+    "ArrayList$Itr" : 68928
+    "(other)" : 1866120
+```
 
-1. **Download** the prebuilt for the device's ABI from
-   `https://github.com/leonardoaramaki/heapstream-skill/releases/download/v<version>/heapstream-prebuilt-v<version>.tar.gz`
-   (owner/repo and version are read from `package.json`, so forks work
-   without modification).
-2. **Build from source** via `jvmti/build.sh` if the download fails. The
-   agent is a Rust crate; the fallback build needs a Rust toolchain
-   (rustup/cargo) plus an Android NDK (used only as the cross-linker).
+Reports also include the allocation-rate curve, **p50/p90/p99** size and rate
+percentiles, per-class growth timelines for the fastest-growing classes,
+per-thread attribution, and the top allocation call sites (with `--stacks`).
 
-Set `HEAPSTREAM_NO_DOWNLOAD=1` to skip step 1 entirely (offline or air-gapped
-environments where you want the NDK build path deterministic).
-
-You can also pre-warm the cache explicitly:
+### 2. "What grew during this flow?" — snapshot diffs
 
 ```bash
-# Force a from-source build for both ABIs (Rust toolchain + NDK):
-~/.claude/skills/heapstream/heapstream build
-
-# Or pull the prebuilts manually:
-curl -L https://github.com/leonardoaramaki/heapstream-skill/releases/latest/download/heapstream-prebuilt-v0.2.0.tar.gz \
-  | tar -xz -C ~/.claude/skills/heapstream/jvmti/build --strip-components=1
+./heapstream snapshot save <pkg> before --prefix com.example
+# …run the suspected flow…
+./heapstream snapshot save <pkg> after  --prefix com.example
+./heapstream snapshot diff <pkg> before after
 ```
 
-## Usage
+Per-class `(count, bytes)` deltas, sorted by what grew. The classic leak-hunt
+opener when you don't yet know the suspect.
 
-Ask Claude Code anything heap-shaped. The skill auto-loads on phrases like:
-- *"check the heap for …"*
-- *"how many `Foo` instances are alive?"*
-- *"what's the current value of the `Bar` flow?"*
-- *"find instances of …"*
-- *"inspect object …"*
+### 3. "Why is this object alive?" — heap queries
 
-Or invoke explicitly: `/heapstream how many MyService objects are alive?`
+Every object reference prints as `tag=N`, and every command accepts a tag —
+drills compose by chaining:
 
-### CLI (no AI loop)
+| Command | Answers |
+|---|---|
+| `classes <pkg> --prefix p` | which classes are loaded |
+| `instances <pkg> <fqcn>` | live count + bytes + tags for a class |
+| `fields <pkg> <tag>` / `statics <pkg> <tag>` | an object's (or class's) fields |
+| `string <pkg> <tag>` / `invoke <pkg> <tag> <m>` | a String's value / call a no-arg method |
+| `retainers <pkg> <tag>` | who holds this object (one-hop, iterate to climb) |
+| `class-of <pkg> <tag>` | what type a tag is |
+| `list-elements` / `map-entries` | walk a List / LinkedHashMap the JVMTI-safe way |
+| `stateflow <pkg> <tag>` / `json-element <pkg> <tag>` | a StateFlow's current value / a JsonElement as text |
+| `hilt-tree <pkg> --prefix p` | the live Dagger/Hilt component→module→binding graph, incl. which scope each Activity owns |
+| `attach <pkg>` | raw-protocol REPL |
 
-The CLI is a native Rust binary with a [ratatui](https://ratatui.rs) TUI.
-`heapstream` at the repo root is a shim that builds it on first use (cargo
-required once), then execs it:
+The typical Activity-leak hunt is three commands: `instances` (count > expected?)
+→ `fields` (is `mDestroyed` true?) → `retainers` (climb to the `STATIC_FIELD`
+that pins it). Pattern guides for Kotlin idioms live in
+[`core/recipes/`](core/recipes/00-overview.md).
 
-```bash
-HS=~/.claude/skills/heapstream/heapstream
-PKG=$(adb shell ps -A | grep com.example.app | awk '{print $NF}' | head -1)
+## How it works
 
-$HS classes   $PKG --prefix com.example
-$HS instances $PKG com.example.MyClass --limit 100
-$HS fields    $PKG <tag>
-$HS string    $PKG <tag>
-$HS methods   $PKG <tag>
-$HS invoke    $PKG <tag> toString
-
-# Kotlin/JVM drills (arrays/maps aren't directly readable via JVMTI)
-$HS list-elements $PKG <list_tag>     # iterator() walk: tag per element
-$HS map-entries   $PKG <map_tag>      # LinkedHashMap head→after walk
-$HS stateflow     $PKG <flow_tag>     # _state$volatile deref
-$HS json-element  $PKG <tag>          # kotlinx JsonElement → text
-
-# "What grew during this flow?" — snapshot diff
-$HS snapshot save $PKG before --prefix com.example
-# …run the suspected flow a few times…
-$HS snapshot save $PKG after  --prefix com.example
-$HS snapshot diff $PKG before after
-
-# "What's allocating right now?" — realtime allocation stream
-$HS allocs $PKG                          # every allocation, live; Ctrl-C to stop
-$HS allocs $PKG --prefix com.example     # only your classes (filtered in-process)
-$HS allocs $PKG --exclude io.noisy.sdk   # drop a noisy package (repeatable)
-$HS allocs $PKG --summary --duration 10  # live per-class table for 10s
-$HS allocs $PKG --sample 50 --format jsonl   # 1-in-50 sample, machine-readable
+```mermaid
+sequenceDiagram
+    participant CLI as heapstream (Rust CLI)
+    participant ART as your app (ART, API 26+)
+    CLI->>ART: adb: push libheapstream.so + am attach-agent
+    Note over ART: agent loads in-process,<br/>opens a local socket
+    CLI->>ART: PING / INSTANCES / FIELDS / ALLOC_STREAM …
+    ART-->>CLI: rows over adb-forwarded socket
+    Note over ART: streaming taps JVMTI VMObjectAlloc —<br/>fired for every managed allocation
+    CLI->>ART: ALLOC_STOP / QUIT
+    Note over ART: instrumentation fully off;<br/>agent idles until next query
 ```
 
-With `--report [PATH]`, the run also writes a **Markdown report** with
-mermaid charts — memory/heap consumption over time (with the OOM ceiling
-drawn in), the allocation-rate curve, size and rate percentiles
-(p50/p90/p99), bytes-by-class pie, per-class growth timelines for the
-fastest-growing classes, thread attribution, and top allocation sites (with
-`--stacks`). Bare `--report` writes `./heapstream-report-<timestamp>.md`.
+The agent sees exactly what the GC sees — every reachable object with its
+real class, fields, and references. Queries map to JVMTI primitives
+(`IterateThroughHeap`, `FollowReferences`, `GetObjectsWithTags`, …). The
+first heapstream code that ever runs in your process is your first query;
+until then the app behaves as if heapstream didn't exist.
 
-Every mode also reports the app's **Anonymous RSS + Swap vs total device
-RAM** (the OOM-relevant footprint), sampled in-process ~1/s, with a Δ since
-stream start. On a terminal, `--summary` is a full TUI with a heap gauge
-(managed-heap growth toward its effective limit — `dalvik.vm.heapgrowthlimit`,
-or `dalvik.vm.heapsize` when the app sets `android:largeHeap` — i.e. distance
-to OutOfMemoryError),
-a realtime memory chart (anon+swap over time, y-axis hugged to the
-observed range so rises *and* dips stay visible), and key bindings
-(`q` quit, `s` cycle sort, `m` toggle chart, `↑/↓` scroll); set
-`HEAPSTREAM_PLAIN=1` (or pipe the output) for the flicker-free ANSI table
-instead.
+**Honest overhead note:** while an allocation stream is active, ART leaves
+its fast-path allocators and the app runs noticeably slower. Scope with
+`--prefix`, thin with `--sample`, keep sessions short. The overhead vanishes
+completely when the stream stops.
 
-`allocs` taps JVMTI `VMObjectAlloc` events — on ART these fire for every
-managed allocation — and streams `(size, class, thread)` rows over the
-socket, ending with a per-class aggregate. While a stream is active the
-runtime leaves its fast-path allocators, so the app runs slower; scope with
-`--prefix`/`--sample` and keep sessions short. The instrumentation is fully
-removed the moment the stream stops. See `core/recipes/alloc-stream.md`.
+## Using it from Claude Code
 
-### Scripting
+This repo is a [Claude Code](https://claude.com/claude-code) skill: with it
+installed under `~/.claude/skills/heapstream`, memory questions in plain
+English — *"find my Activity leak"*, *"what's holding this Fragment"*,
+*"stream allocations while I scroll"*, *"show me the Hilt tree"* — trigger
+the skill, and the assistant runs the right command sequence and interprets
+the results. `SKILL.md` is the playbook it follows.
 
-Every object reference prints as `tag=N` and every command accepts a tag, so
-drills compose in any language by chaining CLI calls
-(`fields → string/invoke/class-of/retainers`). For machine-readable output use
-`allocs --format jsonl` and `snapshot diff --format json`.
+For repeat project-specific questions, add a thin extension: a script that
+pins your package name and chains CLI calls (any language — the CLI is the
+API). See "Project extensions" in [`SKILL.md`](SKILL.md).
 
-See `core/recipes/00-overview.md` for the pattern reference.
+## Repo map
 
-## Project extensions
-
-The generic skill knows nothing about your app's class names. For repeat
-investigations, layer a thin extension on top:
-
-```
-my-android-app/
-└── .claude/skills/myapp-heap/
-    ├── SKILL.md          # auto-triggers on "what's the active session?"
-    ├── scripts/          # one script per common query (any language)
-    │   ├── current_user.sh
-    │   └── …
-    └── recipes/          # markdown notes on your app's class layouts
-        └── session.md
-```
-
-Each extension script pins the package name and chains CLI calls:
-
-```bash
-#!/usr/bin/env bash
-# Show the current logged-in user.
-HS=~/.claude/skills/heapstream/heapstream
-PKG=com.example.myapp
-
-TAG=$($HS instances $PKG com.example.myapp.session.SessionManager --limit 1 \
-      | sed -n '3p' | awk '{print $1}')
-$HS fields $PKG "$TAG"          # → drill from here (stateflow / string / …)
-```
-
-When a user asks Claude Code a project-specific heap question, it'll prefer
-running your extension scripts over improvising drills.
-
-## What this is built on
-
-- **JVMTI agent** (`jvmti/` — a Rust cdylib) — attaches to the app process
-  via `am attach-agent`, exposes a tiny socket protocol (`PING /
-  LIST_CLASSES / INSTANCES / FIELDS / STRING / METHODS / INVOKE / RETAINERS /
-  STATICS / ALLOC_STREAM / QUIT`). The JVMTI FFI surface is hand-written in
-  `jvmti/src/jvmti.rs`, transcribed from the `jvmti.h` kept in-repo as the
-  ABI reference.
-- **`cli/`** — the Rust CLI (clap + ratatui): pushes/loads the agent, sets
-  up the adb forward, wraps the protocol, and layers the Kotlin/JVM pattern
-  helpers on top (StateFlow drill, LinkedHashMap traversal, `JsonElement`
-  reads). `heapstream` at the repo root builds and execs it.
-- **`core/recipes/`** — markdown guides documenting these patterns matched to
-  source-level Kotlin idioms.
+| Path | What |
+|---|---|
+| `heapstream` | CLI shim — builds `cli/` on first use, then execs it |
+| `cli/` | Rust CLI (clap + [ratatui](https://ratatui.rs)) — every command above |
+| `jvmti/` | the native agent — Rust cdylib over a hand-written JVMTI FFI |
+| `core/recipes/` | pattern guides: leaks, StateFlow, collections, Hilt, serialization |
+| `SKILL.md` | the Claude Code playbook |
 
 ## Limitations
 
-- **No-arg methods only** for `invoke`. Methods with parameters can't be called
-  via JVMTI without bytecode generation.
-- **`Object[]` arrays** don't expose elements via `fields` — you must iterate
-  via `iterator()` (`heapstream list-elements` handles this).
-- **`HashMap`** has no insertion-order chain; only `LinkedHashMap` (and Kotlin's
-  default `mapOf` / `mutableMapOf`) can be traversed cheaply.
-- **`SharedFlow`** (without the `State` prefix) doesn't expose a current value
-  — refactor producers to `StateFlow` for cheap heap visibility.
-
-See `core/recipes/` for full pattern coverage.
-
-## License
-
-MIT — see [`LICENSE`](LICENSE).
+- `invoke` is **no-arg methods only** (JVMTI can't synthesize arguments).
+- Array elements aren't readable via field queries — use `list-elements`
+  (iterator walk) for collections; that's an ART/JVMTI constraint.
+- Plain `HashMap` has no cheap traversal; `LinkedHashMap` (Kotlin's default
+  `mapOf`/`mutableMapOf`) walks in insertion order via `map-entries`.
+- `SharedFlow` exposes no "current value" — only `StateFlow` does.
+- Release builds refuse JVMTI attach unless the device is rooted — by design,
+  the same rule debuggers follow.
