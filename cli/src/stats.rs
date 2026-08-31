@@ -52,16 +52,41 @@ impl Sort {
     }
 }
 
-#[derive(Default)]
+/// Cap on distinct thread names tracked for the report; overflow lands in
+/// "(other threads)".
+const THREAD_TRACK_CAP: usize = 64;
+
 pub struct Stats {
     pub agg: HashMap<String, ClassAgg>,
     pub sites: HashMap<(String, Vec<String>), ClassAgg>,
     pub total_events: u64,
     pub total_bytes: u64,
+    /// log2-bucketed allocation-size histogram (bucket i = sizes in
+    /// [2^i, 2^(i+1))) — feeds the report's p50/p90/p99 size percentiles.
+    pub size_hist: [u64; 48],
+    /// Events per allocating thread — feeds the report's thread table.
+    pub thread_counts: HashMap<String, u64>,
     window: HashMap<String, u64>, // per-interval count, reset each snapshot
     ema: HashMap<String, f64>,    // trailing per-class rate (events/sec)
     hot_hold: HashMap<String, (Option<f64>, u32)>, // (growth, intervals left)
     snaps: u32,
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Stats {
+            agg: HashMap::new(),
+            sites: HashMap::new(),
+            total_events: 0,
+            total_bytes: 0,
+            size_hist: [0; 48],
+            thread_counts: HashMap::new(),
+            window: HashMap::new(),
+            ema: HashMap::new(),
+            hot_hold: HashMap::new(),
+            snaps: 0,
+        }
+    }
 }
 
 impl Stats {
@@ -72,6 +97,14 @@ impl Stats {
         e.count += 1;
         e.bytes += ev.size;
         *self.window.entry(ev.fqcn.clone()).or_default() += 1;
+        let bucket = (63 - ev.size.max(1).leading_zeros() as usize).min(self.size_hist.len() - 1);
+        self.size_hist[bucket] += 1;
+        if self.thread_counts.len() < THREAD_TRACK_CAP || self.thread_counts.contains_key(&ev.thread)
+        {
+            *self.thread_counts.entry(ev.thread.clone()).or_default() += 1;
+        } else {
+            *self.thread_counts.entry("(other threads)".into()).or_default() += 1;
+        }
         if !ev.stack.is_empty() {
             let s = self
                 .sites

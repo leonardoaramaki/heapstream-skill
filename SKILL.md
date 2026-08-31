@@ -128,7 +128,7 @@ $HS json-element <package> <tag>    # kotlinx JsonElement → text
 $HS allocs <package> [--prefix com.example]
     [--exclude com.noisy.sdk] [--sample N] [--duration S] [--summary]
     [--top N] [--format jsonl] [--sort rate|growth|bytes|count]
-    [--stacks [DEPTH]]
+    [--stacks [DEPTH]] [--report PATH] [--no-report]
     # --stacks captures the allocating call stack per event and reports
     # "Top allocation sites" — answers "where do these objects come from".
     # Pair with a narrow --prefix (it's costly per event).
@@ -138,6 +138,11 @@ $HS allocs <package> [--prefix com.example]
     # If the app crashes/quits mid-stream, a post-mortem prints instead:
     # last memory report before death (flags likely OOM kills) + the
     # classes that allocated the most within the filter, with at-death Δ/s.
+    # Every run also writes a Markdown report with mermaid charts (memory
+    # over time vs the OOM ceiling, rate curve, p50/p90/p99 size & rate
+    # percentiles, bytes-by-class pie, per-class growth timelines, thread
+    # attribution) to ./heapstream-report-<timestamp>.md — --report PATH
+    # to place it, --no-report to skip.
 
 # Snapshot diffs — capture two points, see what grew between them.
 $HS snapshot save <package> <name> [--prefix com.example]

@@ -22,3 +22,6 @@ node_modules/
 
 # Rust CLI build artifacts
 cli/target/
+
+# Post-run allocation reports
+heapstream-report-*.md

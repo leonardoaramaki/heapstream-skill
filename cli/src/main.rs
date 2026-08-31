@@ -10,6 +10,7 @@ mod agent;
 mod commands;
 mod hilt;
 mod render;
+mod report;
 mod snapshot;
 mod stats;
 mod tui;
@@ -215,6 +216,13 @@ struct AllocsArgs {
     /// jsonl: one JSON object per event plus a final summary object
     #[arg(long, value_enum, default_value_t = FormatArg::Text)]
     format: FormatArg,
+    /// Write the post-run Markdown report (mermaid charts) to this path
+    /// (default: ./heapstream-report-<timestamp>.md)
+    #[arg(long, value_name = "PATH")]
+    report: Option<String>,
+    /// Skip the post-run Markdown report
+    #[arg(long)]
+    no_report: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -256,6 +264,14 @@ pub struct Shared {
     /// (elapsed seconds, java+native heap MiB) — the chart's second line;
     /// empty when the agent doesn't report the heap split.
     pub heap_history: Vec<(f64, f64)>,
+    /// (elapsed seconds, managed heap MiB) — the report's heap-vs-limit chart.
+    pub java_history: Vec<(f64, f64)>,
+    /// Events recorded per elapsed second — the report's rate chart and
+    /// rate percentiles. Index = second since stream start.
+    pub rate_secs: Vec<u64>,
+    /// Cumulative count over time for the run's heaviest classes, sampled
+    /// every ~2s in the pump — the report's per-class growth charts.
+    pub class_timeline: std::collections::HashMap<String, Vec<(f64, u64)>>,
     /// Set when the agent connection dies mid-stream (app crashed / was
     /// killed / quit) — triggers the post-mortem summary.
     pub stream_died: Option<String>,
@@ -347,7 +363,32 @@ fn pump(
 ) {
     conn.set_read_timeout(Duration::from_millis(300));
     let mut stop_sent = false;
+    let mut last_growth_sample = Instant::now();
     loop {
+        // Sample cumulative counts of the heaviest classes for the report's
+        // growth charts (~2s cadence; at most 40 classes ever tracked).
+        if last_growth_sample.elapsed() >= Duration::from_secs(2) {
+            last_growth_sample = Instant::now();
+            let mut s = shared.lock().unwrap();
+            let elapsed = s.start.elapsed().as_secs_f64();
+            let mut top: Vec<(String, u64, u64)> = s
+                .stats
+                .agg
+                .iter()
+                .map(|(k, v)| (k.clone(), v.bytes, v.count))
+                .collect();
+            top.sort_by(|a, b| b.1.cmp(&a.1));
+            top.truncate(10);
+            for (fqcn, _, count) in top {
+                let tracked = s.class_timeline.contains_key(&fqcn);
+                if tracked || s.class_timeline.len() < 40 {
+                    let series = s.class_timeline.entry(fqcn).or_default();
+                    if series.len() < 14_400 {
+                        series.push((elapsed, count));
+                    }
+                }
+            }
+        }
         let want_stop = stop.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d);
         if want_stop && !stop_sent {
             stop_sent = true;
@@ -378,6 +419,9 @@ fn pump(
                     if let Some(heap_kb) = mem.heap_kb() {
                         s.heap_history.push((elapsed, heap_kb as f64 / 1024.0));
                     }
+                    if let Some(java_kb) = mem.java_kb {
+                        s.java_history.push((elapsed, java_kb as f64 / 1024.0));
+                    }
                     const MEM_HISTORY_CAP: usize = 14_400; // ~4h at 1/s
                     fn cap(hist: &mut Vec<(f64, f64)>) {
                         if hist.len() > MEM_HISTORY_CAP {
@@ -387,8 +431,19 @@ fn pump(
                     }
                     cap(&mut s.mem_history);
                     cap(&mut s.heap_history);
+                    cap(&mut s.java_history);
                 } else if let Some(ev) = parse_alloc_line(&line) {
-                    shared.lock().unwrap().stats.record(&ev);
+                    {
+                        let mut s = shared.lock().unwrap();
+                        s.stats.record(&ev);
+                        let sec = s.start.elapsed().as_secs() as usize;
+                        if sec < 14_400 {
+                            if s.rate_secs.len() <= sec {
+                                s.rate_secs.resize(sec + 1, 0);
+                            }
+                            s.rate_secs[sec] += 1;
+                        }
+                    }
                     on_event(&ev, shared);
                 }
             }
@@ -487,6 +542,9 @@ fn cmd_allocs(args: AllocsArgs) -> Result<()> {
         start,
         mem_history: Vec::new(),
         heap_history: Vec::new(),
+        java_history: Vec::new(),
+        rate_secs: Vec::new(),
+        class_timeline: std::collections::HashMap::new(),
         stream_died: None,
         end_line: None,
     }));
@@ -654,6 +712,26 @@ fn cmd_allocs(args: AllocsArgs) -> Result<()> {
     };
     let dropped = field("dropped").unwrap_or(0);
     let seen = field("seen").unwrap_or(s.stats.total_events);
+
+    if !args.no_report {
+        let process_alive =
+            s.stream_died.as_ref().map(|_| adb::get_pid(&args.package).is_some());
+        let ctx = report::ReportCtx {
+            package: &args.package,
+            prefixes: &args.prefix,
+            excludes: &args.exclude,
+            sample: args.sample,
+            duration_s: elapsed,
+            dropped,
+            seen,
+            died: s.stream_died.as_deref(),
+            process_alive,
+        };
+        match report::write(args.report.as_deref(), &ctx, &s) {
+            Ok(path) => eprintln!("{}Report: {}{}", c::DIM, path.display(), c::RESET),
+            Err(e) => eprintln!("{}report failed: {e}{}", c::YELLOW, c::RESET),
+        }
+    }
 
     if let Some(died) = s.stream_died.clone() {
         if !jsonl {

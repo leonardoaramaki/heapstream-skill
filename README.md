@@ -151,6 +151,14 @@ $HS allocs $PKG --summary --duration 10  # live per-class table for 10s
 $HS allocs $PKG --sample 50 --format jsonl   # 1-in-50 sample, machine-readable
 ```
 
+Every `allocs` run also writes a **Markdown report** with mermaid charts —
+memory/heap consumption over time (with the OOM ceiling drawn in), the
+allocation-rate curve, size and rate percentiles (p50/p90/p99), bytes-by-class
+pie, per-class growth timelines for the fastest-growing classes, thread
+attribution, and top allocation sites (with `--stacks`). Default path is
+`./heapstream-report-<timestamp>.md`; choose one with `--report PATH` or skip
+with `--no-report`.
+
 Every mode also reports the app's **Anonymous RSS + Swap vs total device
 RAM** (the OOM-relevant footprint), sampled in-process ~1/s, with a Δ since
 stream start. On a terminal, `--summary` is a full TUI with a heap gauge
