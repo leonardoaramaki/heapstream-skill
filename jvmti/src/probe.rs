@@ -413,14 +413,11 @@ unsafe fn timed_call(env: *mut JNIEnv, rt: &Runtime, hook: &Hook, args: jobjectA
 
     let stack = if slow && group.stack_depth > 0 {
         let methods = jvmti.get_stack_trace(std::ptr::null_mut(), group.stack_depth as usize);
-        let frames: Vec<String> = methods
+        let raw: Vec<String> = methods
             .into_iter()
-            // Skip our own frames: HsBridge.callback and the hooked method's
-            // LSPlant trampoline appear above the real caller.
             .map(|m| alloc::frame_name(jvmti, env, m))
-            .filter(|f| !f.starts_with("dev.heapstream."))
             .collect();
-        Some(frames.join(";"))
+        Some(strip_probe_frames(&raw).join(";"))
     } else {
         None
     };
@@ -582,6 +579,25 @@ unsafe fn render_args(
             out.push(';');
         }
         out.push_str(&format!("{}={}", idx, escape(&text)));
+    }
+    out
+}
+
+/// Drop the probe machinery's own frames from a captured stack: LSPlant's
+/// generated hooker class (`HsProbe_.<method>`, which is also how the hooked
+/// method itself appears on the stack), our bridge class, and the
+/// `Method.invoke` frame through which an enclosing probe called its backup.
+fn strip_probe_frames(frames: &[String]) -> Vec<String> {
+    let is_probe = |f: &str| f.starts_with("HsProbe_") || f.starts_with("dev.heapstream.HsBridge");
+    let mut out = Vec::with_capacity(frames.len());
+    for (i, f) in frames.iter().enumerate() {
+        if is_probe(f) {
+            continue;
+        }
+        if f == "java.lang.reflect.Method.invoke" && frames.get(i + 1).map_or(false, |n| is_probe(n)) {
+            continue;
+        }
+        out.push(f.clone());
     }
     out
 }
@@ -1533,6 +1549,35 @@ mod tests {
         );
         let bare = Event { fp: None, flags: 0, argsfp: None, args: None, stack: None, ..ev };
         assert_eq!(format_event(&bare), "P\t3\tmain\t1\t1200\t300\t900\t-1\t-\t0\tt=555");
+    }
+
+    #[test]
+    fn strips_probe_machinery_frames() {
+        let raw: Vec<String> = [
+            "HsProbe_.doFrame",
+            "android.view.Choreographer$FrameDisplayEventReceiver.run",
+            "android.os.Handler.handleCallback",
+            "android.os.Handler.dispatchMessage",
+            "java.lang.reflect.Method.invoke",
+            "HsProbe_.dispatchMessage",
+            "android.os.Looper.loopOnce",
+            "java.lang.reflect.Method.invoke", // genuine app reflection: kept
+            "com.app.Plugin.call",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            strip_probe_frames(&raw),
+            vec![
+                "android.view.Choreographer$FrameDisplayEventReceiver.run",
+                "android.os.Handler.handleCallback",
+                "android.os.Handler.dispatchMessage",
+                "android.os.Looper.loopOnce",
+                "java.lang.reflect.Method.invoke",
+                "com.app.Plugin.call",
+            ]
+        );
     }
 
     #[test]

@@ -183,6 +183,10 @@ pub fn cmd_probe(args: ProbeArgs) -> Result<()> {
     }
     for t in &args.target {
         let mut spec = TargetSpec::from_cli(t)?;
+        // Ad-hoc targets always fingerprint arguments: redundancy ("same
+        // arguments over and over") is one of the primary findings, and
+        // hashCode() per argument is cheap next to the hook itself.
+        spec.fingerprint = true;
         if compose_active {
             // Composables: per-parameter hashes drive unstable-model
             // detection; class names for the first few args label them.
@@ -440,6 +444,9 @@ pub fn cmd_probe(args: ProbeArgs) -> Result<()> {
                     "wall_us": ev.wall_us, "cpu_us": ev.cpu_us, "excl_us": ev.excl_us,
                     "flags": ev.flags,
                 });
+                if let Some(t) = ev.ts_us {
+                    obj["t_us"] = serde_json::json!(t);
+                }
                 if let Some(b) = ev.bytes {
                     obj["bytes"] = serde_json::json!(b);
                 }

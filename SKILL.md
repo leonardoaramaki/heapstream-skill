@@ -243,6 +243,7 @@ package name, then build helpers as patterns emerge.
 | `no targets from preset X resolved in this app` | The library the preset targets (Room, OkHttp, RecyclerView, Compose…) is not in this app | Drop the preset or use `--target` on the app's own equivalent. |
 | `ERR unknown command` for `PROBE_ADD` | Stale `libheapstream.so` from before probes existed | Re-fetch/rebuild the agent, `am force-stop <pkg>`, relaunch, re-attach. |
 | App noticeably slow during `probe` | A very hot target is probed | `--sample N` on that target, shorten `--duration`, probe fewer methods. |
+| `hooks removed: OK cleared=0 failed=N` | The agent could not install its jmethodID remapping hook on this ART build; hooks stay installed as disabled pass-throughs | Harmless for the session (tiny per-call cost on the probed methods). `am force-stop <pkg>` to get a clean process; report the device/ART version. |
 | App crashes during `classes` / `snapshot save` with `runtime.cc:709` and `JNIEnvExt::AddLocalReference` in the stack | Stale `.so` from before the JNI local-frame fix — ART's `GetLoadedClasses` overflows the local-ref table on big apps (10k+ classes) and aborts the process | Rebuild + `am force-stop <pkg>` and re-attach. As an immediate workaround, scope with `--prefix com.example` to skip full enumeration. |
 
 ## What to investigate: $ARGUMENTS

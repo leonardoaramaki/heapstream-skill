@@ -254,3 +254,7 @@ API). See "Project extensions" in [`SKILL.md`](SKILL.md).
   their synchronous prefix only.
 - LSPlant is LGPL-3.0 and Dobby Apache-2.0; both are linked into the
   prebuilt `libheapstream.so`. heapstream itself stays MIT.
+- Probes are removed when the command ends. On a device where the agent
+  cannot install its jmethodID remapping hook (it says so in `adb logcat -s
+  heapstream`), hooks are left in place as disabled pass-throughs until the
+  app restarts, because removing them would crash the app.

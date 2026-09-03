@@ -418,6 +418,34 @@ objects, and a final `{"summary":{"overhead_us","targets":[…],"ranked":[…],
 - Overhead sanity: `overhead_us` reported at init should be single-digit
   microseconds on arm64; if it is not, the calibration or backup path is wrong.
 
+## Findings from the first device bring-up (2026-09-03, Pixel 8a AVD, API 36)
+
+- **jmethodIDs under JVMTI.** With an agent attached ART uses index-based
+  jmethodIDs. `EncodeGenericId` computes a method's index inside its declaring
+  class; LSPlant's backup methods live in a generated class but carry the
+  target's declaring class, so encoding one (LSPlant's own `UnHook`, or a
+  `GetStackTrace` through a backup frame) segfaults. LSPlant's remapping hook
+  on `EncodeGenericId` did not install in this configuration, so the shim
+  installs heapstream's own (`hs_jni_id_hook_install`) and the agent registers
+  every backup→target pair. `Runtime::SetJniIdType(kPointer)` is not an
+  option: ART only allows the switch from the swapable state, and JVMTI has
+  already moved to indices.
+- **LSPlant `UnHook` ordering.** It erased the backup mapping before calling
+  `FromReflectedMethod(backup)`. Carried as
+  `jvmti/native/patches/lsplant-unhook-jni-id.patch`, applied by `build.sh`.
+- **Dobby.** Upstream's arm64 `.asm` uses Mach-O `@PAGE` relocations and does
+  not assemble for Android; the LSPosed fork does. `__clear_cache` from
+  compiler-rt must be linked explicitly (`HS_BUILTINS`) because rustc links
+  with `-nodefaultlibs`.
+- **LSPlant flips the runtime to non-Java-debuggable** at the end of `Init`
+  (its workaround for inlined `ShouldUseInterpreterEntrypoint`). Existing
+  JVMTI features kept working in testing; noted in case a JVMTI capability
+  that checks debuggability regresses.
+- **Measured overhead**: ~160–170 ns per probed call on the arm64 emulator,
+  reported as `overhead_us≈0.2–0.3`.
+- If the id-remap hook cannot be installed, `PROBE_CLEAR` leaves hooks in
+  place (disabled, pass-through) instead of crashing the app, and says so.
+
 ## Open risks
 
 - C++20 modules in LSPlant make the CMake stage sensitive to NDK and CMake
