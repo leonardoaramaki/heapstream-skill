@@ -332,7 +332,11 @@ unsafe extern "C" fn dispatch(
         && !group.calibration
         && (group.sample <= 1 || n % group.sample == 0);
     if !record {
-        return invoke_backup(env, &rt, &hook, args).0;
+        let (result, thrown) = invoke_backup(env, &rt, &hook, args);
+        if !thrown.is_null() {
+            jni!(env, Throw)(env, thrown);
+        }
+        return result;
     }
 
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -357,7 +361,13 @@ unsafe fn timed_call(env: *mut JNIEnv, rt: &Runtime, hook: &Hook, args: jobjectA
     let w0 = now_ns(libc::CLOCK_MONOTONIC);
     let c0 = now_ns(libc::CLOCK_THREAD_CPUTIME_ID);
 
-    let (result, threw) = invoke_backup(env, rt, hook, args);
+    // If the original throws, the exception must NOT stay pending while we
+    // keep using JNI below (CheckJNI aborts the process on the next call —
+    // seen as a native crash while an app was already OutOfMemoryError-ing).
+    // invoke_backup hands it back cleared; it is re-thrown right before
+    // returning to the caller.
+    let (result, thrown) = invoke_backup(env, rt, hook, args);
+    let threw = !thrown.is_null();
 
     let c1 = now_ns(libc::CLOCK_THREAD_CPUTIME_ID);
     let w1 = now_ns(libc::CLOCK_MONOTONIC);
@@ -445,13 +455,17 @@ unsafe fn timed_call(env: *mut JNIEnv, rt: &Runtime, hook: &Hook, args: jobjectA
             ring.events.push_back(ev);
         }
     }
+    if threw {
+        jni!(env, Throw)(env, thrown);
+    }
     result
 }
 
 /// Invoke the original method through the LSPlant backup. Returns the
-/// (boxed) result and whether the call threw. A thrown exception is left
-/// pending on `env` so it propagates to the hooked method's caller.
-unsafe fn invoke_backup(env: *mut JNIEnv, rt: &Runtime, hook: &Hook, args: jobjectArray) -> (jobject, bool) {
+/// (boxed) result and the exception it threw (a local ref, or null). The
+/// exception is *cleared* on `env`; the caller re-throws it once it is done
+/// with JNI, because no JNI call is legal while an exception is pending.
+unsafe fn invoke_backup(env: *mut JNIEnv, rt: &Runtime, hook: &Hook, args: jobjectArray) -> (jobject, jobject) {
     let len = if args.is_null() { 0 } else { jni!(env, GetArrayLength)(env, args) };
     let (receiver, call_args, owned) = if hook.is_static || len == 0 {
         (std::ptr::null_mut(), args, false)
@@ -488,12 +502,9 @@ unsafe fn invoke_backup(env: *mut JNIEnv, rt: &Runtime, hook: &Hook, args: jobje
                 to_throw = cause;
             }
         }
-        if !to_throw.is_null() {
-            jni!(env, Throw)(env, to_throw);
-        }
-        return (std::ptr::null_mut(), true);
+        return (std::ptr::null_mut(), to_throw);
     }
-    (result, false)
+    (result, std::ptr::null_mut())
 }
 
 /// (combined FNV-1a over per-arg hashCodes, "h,h,h" per-arg list).

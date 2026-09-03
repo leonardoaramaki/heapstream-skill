@@ -40,6 +40,11 @@ public class MainActivity extends Activity {
                 work("same-key");
                 work("same-key");
                 work("same-key");
+                try {
+                    boom("frame " + frames);
+                } catch (IllegalStateException expected) {
+                    // Probe target that throws: exercises the exception path.
+                }
                 postInvalidateOnAnimation();
             }
         };
@@ -51,6 +56,11 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         handler.removeCallbacks(slowMessage);
         super.onDestroy();
+    }
+
+    /** Probe target that always throws (the hook must propagate it cleanly). */
+    public String boom(String why) {
+        throw new IllegalStateException(why);
     }
 
     /** Probe target: called with identical arguments (redundant work). */
