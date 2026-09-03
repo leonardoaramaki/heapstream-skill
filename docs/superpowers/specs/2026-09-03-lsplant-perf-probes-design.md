@@ -136,6 +136,12 @@ loader); `GetClassMethods`; match by name and, if given, signature;
 name is hooked under the same probe id. Class not loaded → `ERR class not
 found` (the CLI reports it as skipped for preset targets). Limit: 256 probes.
 
+Options: `alloc=1` enables per-call allocation bytes (turns on the alloc
+listener while the probe exists); `sample=<n>` records every n-th call and
+only counts the rest, for very hot targets; `argfmt` selects arguments to
+render on slow events (see Section 2). `PROBE_DEOPT <fqcn> <method>` calls
+LSPlant's `Deoptimize` on a caller so an inlined probe target starts hitting.
+
 ### Callback path (runs on the calling thread)
 
 1. `t0_wall = clock_gettime(CLOCK_MONOTONIC)`, `t0_cpu =
