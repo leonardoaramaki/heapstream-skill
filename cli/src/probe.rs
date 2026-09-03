@@ -260,7 +260,10 @@ pub fn cmd_probe(args: ProbeArgs) -> Result<()> {
                     skipped.push(format!("{} ({reason})", planned.spec.label()));
                     continue;
                 }
-                if planned.preset.is_some() && not_loaded {
+                if not_loaded {
+                    // Preset or --target: a class that isn't loaded (or a
+                    // renamed method) shouldn't sink the whole run. It is
+                    // listed under "skipped"; an all-empty run still errors.
                     skipped.push(format!("{} ({reason})", planned.spec.label()));
                     continue;
                 }
@@ -315,7 +318,7 @@ pub fn cmd_probe(args: ProbeArgs) -> Result<()> {
                 );
             }
         }
-        if per_preset.values().sum::<usize>() == 0 && args.target.is_empty() {
+        if added == 0 {
             bail!("no probe targets resolved in this app");
         }
         for caller in &args.deopt_caller {

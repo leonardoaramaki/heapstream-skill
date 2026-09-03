@@ -690,9 +690,62 @@ unsafe fn cstr(s: &str) -> CString {
     CString::new(s).unwrap_or_default()
 }
 
-/// ClassLoader.getSystemClassLoader() — on Android this is the app's
-/// PathClassLoader, so classes loaded through it see the app's code.
+/// The app's class loader: the main thread's context class loader, which
+/// ActivityThread points at the APK's PathClassLoader. (Android's "system"
+/// class loader is NOT the app loader — it only knows java.class.path — so
+/// Class.forName through it misses every app class that isn't loaded yet.)
+/// Falls back to the system loader if the main looper isn't available.
 unsafe fn app_class_loader(env: *mut JNIEnv) -> jobject {
+    let looper_class = jni!(env, FindClass)(env, b"android/os/Looper\0".as_ptr() as *const c_char);
+    if !looper_class.is_null() {
+        let get_main = jni!(env, GetStaticMethodID)(
+            env,
+            looper_class,
+            b"getMainLooper\0".as_ptr() as *const c_char,
+            b"()Landroid/os/Looper;\0".as_ptr() as *const c_char,
+        );
+        let get_thread = jni!(env, GetMethodID)(
+            env,
+            looper_class,
+            b"getThread\0".as_ptr() as *const c_char,
+            b"()Ljava/lang/Thread;\0".as_ptr() as *const c_char,
+        );
+        let thread_class = jni!(env, FindClass)(env, b"java/lang/Thread\0".as_ptr() as *const c_char);
+        let get_ccl = if thread_class.is_null() {
+            std::ptr::null_mut()
+        } else {
+            jni!(env, GetMethodID)(
+                env,
+                thread_class,
+                b"getContextClassLoader\0".as_ptr() as *const c_char,
+                b"()Ljava/lang/ClassLoader;\0".as_ptr() as *const c_char,
+            )
+        };
+        if !get_main.is_null() && !get_thread.is_null() && !get_ccl.is_null() {
+            let looper = jni!(env, CallStaticObjectMethod)(env, looper_class, get_main);
+            if !looper.is_null() {
+                let thread = jni!(env, CallObjectMethod)(env, looper, get_thread);
+                jni!(env, DeleteLocalRef)(env, looper);
+                if !thread.is_null() {
+                    let loader = jni!(env, CallObjectMethod)(env, thread, get_ccl);
+                    jni!(env, DeleteLocalRef)(env, thread);
+                    if !clear_exception(env) && !loader.is_null() {
+                        jni!(env, DeleteLocalRef)(env, looper_class);
+                        if !thread_class.is_null() {
+                            jni!(env, DeleteLocalRef)(env, thread_class);
+                        }
+                        return loader;
+                    }
+                }
+            }
+        }
+        clear_exception(env);
+        jni!(env, DeleteLocalRef)(env, looper_class);
+        if !thread_class.is_null() {
+            jni!(env, DeleteLocalRef)(env, thread_class);
+        }
+    }
+    clear_exception(env);
     let cl_class = jni!(env, FindClass)(env, b"java/lang/ClassLoader\0".as_ptr() as *const c_char);
     if cl_class.is_null() {
         clear_exception(env);
