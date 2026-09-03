@@ -1,0 +1,25 @@
+diff --git a/lsplant/src/main/jni/lsplant.cc b/lsplant/src/main/jni/lsplant.cc
+index 3270c06..68355c9 100644
+--- a/lsplant/src/main/jni/lsplant.cc
++++ b/lsplant/src/main/jni/lsplant.cc
+@@ -920,6 +920,12 @@ using ::lsplant::IsHooked;
+         LOGE("Unable to unhook a method that is not hooked");
+         return false;
+     }
++    // heapstream patch: resolve the backup's jmethodID while it is still
++    // registered as a backup. On Java-debuggable processes ART uses indirect
++    // jmethodIDs, and EncodeGenericId relies on the backup -> target mapping
++    // (jni_id_manager.cxx); after the erase below it computes a bogus method
++    // index inside the wrong class and segfaults.
++    auto *backup_method = env->FromReflectedMethod(reflected_backup);
+     // FIXME: not atomic, but should be fine
+     hooked_methods_.erase(backup);
+     proxied_backup_methods_.erase(backup);
+@@ -927,7 +933,6 @@ using ::lsplant::IsHooked;
+         it.second.erase(target);
+         return it.second.empty();
+     });
+-    auto *backup_method = env->FromReflectedMethod(reflected_backup);
+     env->DeleteGlobalRef(reflected_backup);
+     if (DoUnHook(target, backup)) {
+         std::apply(

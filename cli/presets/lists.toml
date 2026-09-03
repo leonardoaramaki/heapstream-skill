@@ -1,0 +1,21 @@
+name = "lists"
+description = "RecyclerView adapters: bind and create view holder timings, bind-to-create ratio"
+report = "histogram"
+
+[[target]]
+class = "androidx.recyclerview.widget.RecyclerView$Adapter"
+method = "onBindViewHolder"
+label = "RecyclerView bind"
+slow_ms = 4
+stack = 8
+optional = true
+show_args = [{ index = 2, as = "string", name = "position" }]
+
+[[target]]
+class = "androidx.recyclerview.widget.RecyclerView$Adapter"
+method = "onCreateViewHolder"
+label = "RecyclerView create"
+slow_ms = 8
+stack = 8
+optional = true
+show_args = [{ index = 2, as = "string", name = "viewType" }]

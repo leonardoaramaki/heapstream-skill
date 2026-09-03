@@ -1,0 +1,12 @@
+name = "compose"
+description = "Compose: snapshot state writes (tagged holders) plus your composables via --target for recomposition counts and unstable-parameter detection"
+report = "histogram"
+
+[[target]]
+class = "androidx.compose.runtime.SnapshotMutableStateImpl"
+method = "setValue"
+label = "state write"
+slow_ms = 1
+argsfp = true
+optional = true
+show_args = [{ index = 0, as = "tag", name = "state" }]

@@ -35,7 +35,8 @@ design does not depend on it.
   together with static libc++. One artifact, one push, one release download.
 - **Dobby as the inline hooker**, not ShadowHook: ShadowHook has no x86_64
   build and heapstream ships x86_64 for emulators. Dobby is what LSPlant's own
-  test app uses.
+  test app uses. We use the LSPosed fork of Dobby: upstream's arm64 assembly
+  uses Mach-O relocation syntax and does not assemble for Android ELF.
 - **Rust owns everything except the shim.** A minimal C++ file exposes a C ABI
   over LSPlant's `InitInfo`, `Hook`, `UnHook`, `Deoptimize`. Everything else
   (probe state, ring, pump, protocol, CLI) is Rust.
@@ -82,7 +83,7 @@ cli (Rust)                         agent (Rust cdylib in-process)
 
 ### Initialization (first `PROBE_ADD`)
 
-1. Shim init: LSPlant's bundled ELF reader resolves `libart.so` symbols
+1. Shim init: a Rust ELF reader (`jvmti/src/elf_sym.rs`) resolves `libart.so` symbols
    (`.dynsym`, `.symtab`, `.gnu_debugdata`); Dobby is registered as inline
    hooker/unhooker; `lsplant::Init` runs with the agent thread's `JNIEnv`.
 2. Load `bridge.dex` via `dalvik.system.InMemoryDexClassLoader` (API 26+) with
@@ -377,8 +378,9 @@ objects, and a final `{"summary":{"overhead_us","targets":[…],"ranked":[…],
   `target/native/<abi>`), emits `rustc-link-search` and `rustc-link-lib=static`
   for the four archives plus `c++_static`, `c++abi`, `log`. Missing directory →
   compile error with instructions.
-- **Toolchain floor**: NDK r27, CMake ≥ 3.28, Ninja. Checked by `build.sh`
-  with clear messages. CI: `ndk-version: r27c`, `apt-get install ninja-build`.
+- **Toolchain floor**: NDK r29 (what LSPlant pins; the r27 clang rejects its
+  C++23), CMake ≥ 3.28, Ninja. Checked by `build.sh` with clear messages.
+  CI: `ndk-version: r29`, `apt-get install ninja-build`.
 - **Bridge dex**: `gen_bridge.sh` = `javac --release 8` + `d8 --min-api 26`;
   output committed as `jvmti/native/bridge.dex`. CI regenerates and `cmp`s to
   catch drift.

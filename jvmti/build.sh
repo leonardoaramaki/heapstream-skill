@@ -7,7 +7,11 @@
 #   - Rust toolchain (rustup + cargo) with the Android targets installed
 #     (the script runs `rustup target add` automatically when rustup exists)
 #   - ANDROID_NDK_HOME or ANDROID_NDK set, or an NDK under the usual SDK dirs
-#     (only the NDK's clang is used, as the cross-linker)
+#     (r29 or newer: LSPlant is C++23 with C++20 modules and pins r29 itself)
+#   - CMake >= 3.28 and Ninja, for the native stage (LSPlant, DexBuilder,
+#     Dobby and the C shim are built as static archives and linked into the
+#     Rust cdylib)
+#   - git submodules initialised (the script does this when they are empty)
 #
 # Usage:
 #   ./build.sh              # build arm64-v8a + x86_64
@@ -72,8 +76,51 @@ if [ ! -d "$NDK_BIN" ]; then
     exit 1
 fi
 
-echo "Using NDK: $NDK_DIR"
+# --- Native-stage toolchain checks ---
+ndk_major="$(sed -n 's/^Pkg.Revision *= *\([0-9]*\).*/\1/p' "$NDK_DIR/source.properties" 2>/dev/null || echo 0)"
+if [ "${ndk_major:-0}" -lt 29 ]; then
+    echo "ERROR: NDK r29 or newer is required (found r${ndk_major:-?} at $NDK_DIR)."
+    echo "       LSPlant is C++23 (static lambdas, consteval) and pins NDK r29 itself."
+    exit 1
+fi
+if ! command -v cmake >/dev/null 2>&1; then
+    echo "ERROR: cmake not found (>= 3.28 required)."; exit 1
+fi
+cmake_ver="$(cmake --version | sed -n 's/^cmake version \([0-9.]*\).*/\1/p')"
+if [ "$(printf '%s\n3.28\n' "$cmake_ver" | sort -V | head -1)" != "3.28" ]; then
+    echo "ERROR: cmake >= 3.28 required (found $cmake_ver)."; exit 1
+fi
+if ! command -v ninja >/dev/null 2>&1; then
+    echo "ERROR: ninja not found (brew install ninja / apt-get install ninja-build)."
+    echo "       CMake needs the Ninja generator for C++20 modules."
+    exit 1
+fi
+if [ ! -f "$SCRIPT_DIR/third_party/LSPlant/lsplant/src/main/jni/CMakeLists.txt" ] \
+   || [ ! -f "$SCRIPT_DIR/third_party/LSPlant/lsplant/src/main/jni/external/dex_builder/CMakeLists.txt" ] \
+   || [ ! -f "$SCRIPT_DIR/third_party/LSPlant/lsplant/src/main/jni/external/dex_builder/external/parallel_hashmap/CMakeLists.txt" ] \
+   || [ ! -f "$SCRIPT_DIR/third_party/Dobby/CMakeLists.txt" ]; then
+    echo "Initialising git submodules (LSPlant, DexBuilder, Dobby)..."
+    # Not --recursive: LSPlant's test-only nested submodules use private
+    # ssh URLs. Only DexBuilder is needed.
+    git -C "$SCRIPT_DIR/.." submodule update --init -- jvmti/third_party/LSPlant jvmti/third_party/Dobby
+    git -C "$SCRIPT_DIR/third_party/LSPlant" submodule update --init lsplant/src/main/jni/external/dex_builder
+    git -C "$SCRIPT_DIR/third_party/LSPlant/lsplant/src/main/jni/external/dex_builder" submodule update --init
+fi
+
+# Local patches to third-party sources (see native/patches/*.patch for why).
+# Idempotent: skip a patch that is already applied.
+for p in "$SCRIPT_DIR"/native/patches/lsplant-*.patch; do
+    [ -f "$p" ] || continue
+    if git -C "$SCRIPT_DIR/third_party/LSPlant" apply --check --reverse "$p" >/dev/null 2>&1; then
+        continue  # already applied
+    fi
+    echo "Applying $(basename "$p") to LSPlant"
+    git -C "$SCRIPT_DIR/third_party/LSPlant" apply "$p"
+done
+
+echo "Using NDK: $NDK_DIR (r$ndk_major)"
 echo "Using cargo: $(cargo --version)"
+echo "Using cmake: $cmake_ver, ninja: $(ninja --version)"
 
 API_LEVEL=26
 
@@ -124,11 +171,35 @@ for abi in "${ABIS[@]}"; do
         fi
     fi
 
+    # --- Native stage: LSPlant + DexBuilder + Dobby + shim as static archives ---
+    native_build="$SCRIPT_DIR/target/native-build/$abi"
+    native_out="$SCRIPT_DIR/target/native/$abi"
+    mkdir -p "$native_build"
+    cmake -S "$SCRIPT_DIR/native" -B "$native_build" -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
+        -DANDROID_ABI="$abi" \
+        -DANDROID_PLATFORM="android-$API_LEVEL" \
+        -DANDROID_STL=c++_static \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CXX_FLAGS="-fvisibility=hidden -fvisibility-inlines-hidden" \
+        -DCMAKE_C_FLAGS="-fvisibility=hidden" > "$native_build.configure.log" 2>&1 \
+        || { cat "$native_build.configure.log"; echo "ERROR: cmake configure failed for $abi"; exit 1; }
+    cmake --build "$native_build" --target hs_archives \
+        || { echo "ERROR: native stage failed for $abi"; exit 1; }
+    mkdir -p "$native_out"
+    cp "$native_build"/archives/*.a "$native_out/"
+    echo "Native archives: $(ls "$native_out" | tr '\n' ' ')"
+
     # Cargo linker env var: CARGO_TARGET_<TRIPLE>_LINKER with - -> _ upper.
     linker_var="CARGO_TARGET_$(echo "$triple" | tr 'a-z-' 'A-Z_')_LINKER"
 
     # 16 KiB page alignment keeps the .so loadable on Android 15+ devices.
+    # compiler-rt builtins (e.g. __clear_cache used by Dobby): rustc links with
+    # -nodefaultlibs, so clang's implicit builtins archive must be named.
+    builtins="$("$clang" -print-libgcc-file-name 2>/dev/null || true)"
     env "$linker_var=$clang" \
+        HS_NATIVE_DIR="$native_out" \
+        HS_BUILTINS="$builtins" \
         RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384" \
         cargo build --release \
         --manifest-path "$SCRIPT_DIR/Cargo.toml" \

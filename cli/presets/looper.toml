@@ -1,0 +1,11 @@
+name = "looper"
+description = "Main-looper messages: Handler.dispatchMessage duration with the target/callback that ran"
+report = "histogram"
+
+[[target]]
+class = "android.os.Handler"
+method = "dispatchMessage"
+label = "looper message"
+slow_ms = 8
+stack = 10
+show_args = [{ index = 1, as = "string", name = "message" }]

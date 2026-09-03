@@ -69,7 +69,14 @@ fn take_snapshot(
                 let tail: String = fqcn.chars().skip(fqcn.chars().count() - 59).collect();
                 format!("…{tail}")
             };
-            eprint!("\r{}  [{}/{}] {:<60}{}", c::DIM, i + 1, total, short, c::RESET);
+            eprint!(
+                "\r{}  [{}/{}] {:<60}{}",
+                c::DIM,
+                i + 1,
+                total,
+                short,
+                c::RESET
+            );
             let _ = std::io::stderr().flush();
         }
     }
@@ -79,8 +86,14 @@ fn take_snapshot(
 }
 
 pub fn cmd_save(package: &str, port: u16, name: &str, prefix: Option<&str>) -> Result<()> {
-    let scope = prefix.map(|p| format!("prefix={p}")).unwrap_or_else(|| "full heap".into());
-    println!("{}Capturing snapshot '{name}' ({scope})...{}", c::CYAN, c::RESET);
+    let scope = prefix
+        .map(|p| format!("prefix={p}"))
+        .unwrap_or_else(|| "full heap".into());
+    println!(
+        "{}Capturing snapshot '{name}' ({scope})...{}",
+        c::CYAN,
+        c::RESET
+    );
     let name = name.to_string();
     let prefix_owned = prefix.map(str::to_string);
     let package_owned = package.to_string();
@@ -118,7 +131,10 @@ fn load_snapshot(package: &str, name: &str) -> Result<serde_json::Value> {
         .with_context(|| format!("no snapshot '{name}' for {package} at {}", path.display()))?;
     let payload: serde_json::Value = serde_json::from_str(&text)?;
     if payload.get("version").and_then(|v| v.as_u64()) != Some(SNAPSHOT_SCHEMA_VERSION) {
-        bail!("snapshot {} has an unsupported schema version", path.display());
+        bail!(
+            "snapshot {} has an unsupported schema version",
+            path.display()
+        );
     }
     Ok(payload)
 }
@@ -155,7 +171,11 @@ pub fn cmd_list(package: Option<&str>) -> Result<()> {
             }
             println!("{}Snapshots for {pkg}:{}", c::BOLD, c::RESET);
             for f in files {
-                let stem = f.file_stem().unwrap_or_default().to_string_lossy().to_string();
+                let stem = f
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
                 match std::fs::read_to_string(&f)
                     .map_err(anyhow::Error::from)
                     .and_then(|t| Ok(serde_json::from_str::<serde_json::Value>(&t)?))
@@ -230,7 +250,13 @@ pub fn cmd_diff(a: DiffArgs) -> Result<()> {
         .filter_map(|k| {
             let (bc, bb) = before.get(k).copied().unwrap_or((0, 0));
             let (ac, ab) = after.get(k).copied().unwrap_or((0, 0));
-            ((bc, bb) != (ac, ab)).then(|| Row { fqcn: k.clone(), bc, ac, bb, ab })
+            ((bc, bb) != (ac, ab)).then(|| Row {
+                fqcn: k.clone(),
+                bc,
+                ac,
+                bb,
+                ab,
+            })
         })
         .collect();
 
@@ -241,7 +267,13 @@ pub fn cmd_diff(a: DiffArgs) -> Result<()> {
     rows.retain(|r| (r.ac - r.bc).abs() >= a.min_delta);
 
     if rows.is_empty() {
-        println!("{}No changes between '{}' and '{}'.{}", c::GREEN, a.before, a.after, c::RESET);
+        println!(
+            "{}No changes between '{}' and '{}'.{}",
+            c::GREEN,
+            a.before,
+            a.after,
+            c::RESET
+        );
         return Ok(());
     }
     if a.by_bytes {
@@ -268,7 +300,12 @@ pub fn cmd_diff(a: DiffArgs) -> Result<()> {
     }
 
     let shown = &rows[..rows.len().min(a.top)];
-    let fqcn_w = shown.iter().map(|r| r.fqcn.chars().count()).max().unwrap_or(4).min(60);
+    let fqcn_w = shown
+        .iter()
+        .map(|r| r.fqcn.chars().count())
+        .max()
+        .unwrap_or(4)
+        .min(60);
 
     let color_int = |n: i64| -> String {
         if n > 0 {
@@ -330,7 +367,11 @@ pub fn cmd_diff(a: DiffArgs) -> Result<()> {
         );
     }
     let hidden = rows.len() - shown.len();
-    let mut summary = format!("{} changed classes, showing top {}", rows.len(), shown.len());
+    let mut summary = format!(
+        "{} changed classes, showing top {}",
+        rows.len(),
+        shown.len()
+    );
     if hidden > 0 {
         summary.push_str(&format!(" (use --top {} for all)", rows.len()));
     }

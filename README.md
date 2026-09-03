@@ -1,8 +1,9 @@
 # heapstream
 
-**X-ray vision for a running Android app's memory.** Stream every allocation
-live, walk the heap object by object, diff what grew, and watch the managed
-heap march toward its OOM ceiling — with zero changes to your app.
+**X-ray vision for a running Android app's memory and performance.** Stream
+every allocation live, walk the heap object by object, diff what grew, watch
+the managed heap march toward its OOM ceiling, and time any method in the app
+to find what janks, blocks or repeats itself — with zero changes to your app.
 
 ```
 allocations — 241,336 events, 24.4 MiB, 268 ev/s      sort=rate   ▲ = ≥2× own trailing rate
@@ -37,11 +38,15 @@ profiler uses) and answers the questions you actually have, live:
 - *What grew during this flow?*
 - *Who is holding this object?*
 - *What's the current value of that `StateFlow`?*
+- *Why does this screen jank, and which method is blocking the main thread?*
+- *Which composable recomposes with unchanged inputs, and which model is unstable?*
 
 Nothing ships in your APK: no Gradle dependency, no SDK init, no manifest
 entry. The agent attaches at runtime to any **debuggable** app (or any app on
 a rooted device) on **Android 8.0+ (API 26)**, and detaches its overhead the
-moment you stop.
+moment you stop. Performance probes are opt-in, installed in memory with
+[LSPlant](https://github.com/LSPosed/LSPlant) on the first `probe` command,
+and removed when it ends or the connection drops.
 
 ## Quick start
 
@@ -50,6 +55,7 @@ git clone https://github.com/leonardoaramaki/heapstream-skill.git ~/.claude/skil
 cd ~/.claude/skills/heapstream
 
 ./heapstream allocs com.example.app --summary        # live allocation TUI
+./heapstream probe  com.example.app --preset jank --summary   # live frame/probe TUI
 ```
 
 That's the whole setup. `./heapstream` is a shim that builds the Rust CLI on
@@ -57,7 +63,8 @@ first use (needs [cargo](https://rustup.rs) once); the native agent
 (`libheapstream.so`) is fetched from the matching GitHub release on first
 attach — prebuilts ship for `arm64-v8a`, `armeabi-v7a`, and `x86_64`. No NDK,
 no Python, no Java tooling. (`HEAPSTREAM_NO_DOWNLOAD=1` forces a local
-`./heapstream build` via the NDK instead.)
+`./heapstream build` instead, which needs NDK r29, CMake ≥ 3.28, Ninja and the
+git submodules — LSPlant is C++23 with C++20 modules.)
 
 Installed as a **Claude Code skill**, it also works hands-free: ask *"why is
 my Activity leaking?"* or *"what grew during login?"* and the assistant drives
@@ -65,7 +72,7 @@ these commands for you.
 
 ## The commands
 
-One binary, three kinds of question:
+One binary, four kinds of question:
 
 ### 1. "What's allocating?" — the live stream
 
@@ -119,7 +126,29 @@ Reports also include the allocation-rate curve, **p50/p90/p99** size and rate
 percentiles, per-class growth timelines for the fastest-growing classes,
 per-thread attribution, and the top allocation call sites (with `--stacks`).
 
-### 2. "What grew during this flow?" — snapshot diffs
+### 2. "Where does the time go?" — performance probes
+
+```bash
+./heapstream probe <pkg> --preset jank --preset lists --duration 15 --summary
+./heapstream probe <pkg> --preset startup --preset db --preset network
+./heapstream probe <pkg> --target com.example.feed.FeedRepository.load --slow-ms 4 --alloc
+./heapstream probe <pkg> --preset compose --target com.example.FeedScreenKt.FeedScreen
+./heapstream probe <pkg> --list-presets
+```
+
+A probe turns a named method into a measurement point: every call is timed on
+the thread it runs on with wall time, CPU time, exclusive time, bytes
+allocated, an argument fingerprint and, for slow calls, the caller stack. The
+run ends with a **ranked bottleneck list**, each entry classified as
+*Blocking* (wall ≫ CPU on the main thread: move it off), *Compute* (make it
+faster), *Redundant* (same arguments over and over: cache it),
+*Allocation-heavy*, or *Compose-unstable* (a model class Compose cannot
+skip). Presets cover the usual suspects — frame timing, main-looper messages,
+coroutine slices, Room/SQLite, OkHttp, RecyclerView binds, Compose state
+writes, startup — and `--target` probes anything else. Debuggable builds
+only; numbers are relative to the build you probe, not to release.
+
+### 3. "What grew during this flow?" — snapshot diffs
 
 ```bash
 ./heapstream snapshot save <pkg> before --prefix com.example
@@ -131,7 +160,7 @@ per-thread attribution, and the top allocation call sites (with `--stacks`).
 Per-class `(count, bytes)` deltas, sorted by what grew. The classic leak-hunt
 opener when you don't yet know the suspect.
 
-### 3. "Why is this object alive?" — heap queries
+### 4. "Why is this object alive?" — heap queries
 
 Every object reference prints as `tag=N`, and every command accepts a tag —
 drills compose by chaining:
@@ -165,8 +194,11 @@ sequenceDiagram
     CLI->>ART: PING / INSTANCES / FIELDS / ALLOC_STREAM …
     ART-->>CLI: rows over adb-forwarded socket
     Note over ART: streaming taps JVMTI VMObjectAlloc —<br/>fired for every managed allocation
-    CLI->>ART: ALLOC_STOP / QUIT
-    Note over ART: instrumentation fully off —<br/>agent idles until next query
+    CLI->>ART: PROBE_ADD Choreographer.doFrame … / PROBE_STREAM
+    Note over ART: LSPlant hooks the method in memory;<br/>every call is timed on its own thread
+    ART-->>CLI: P <id> <thread> <wall> <cpu> … events
+    CLI->>ART: PROBE_STOP / PROBE_CLEAR / QUIT
+    Note over ART: hooks removed, instrumentation off —<br/>agent idles until next query
 ```
 
 The agent sees exactly what the GC sees — every reachable object with its
@@ -178,7 +210,9 @@ until then the app behaves as if heapstream didn't exist.
 **Honest overhead note:** while an allocation stream is active, ART leaves
 its fast-path allocators and the app runs noticeably slower. Scope with
 `--prefix`, thin with `--sample`, keep sessions short. The overhead vanishes
-completely when the stream stops.
+completely when the stream stops. Probes cost a fixed few microseconds per
+probed call (measured at attach and reported as `overhead_us`); unprobed code
+is untouched, and every hook is removed when the command ends.
 
 ## Using it from Claude Code
 
@@ -199,8 +233,9 @@ API). See "Project extensions" in [`SKILL.md`](SKILL.md).
 |---|---|
 | `heapstream` | CLI shim — builds `cli/` on first use, then execs it |
 | `cli/` | Rust CLI (clap + [ratatui](https://ratatui.rs)) — every command above |
-| `jvmti/` | the native agent — Rust cdylib over a hand-written JVMTI FFI |
-| `core/recipes/` | pattern guides: leaks, StateFlow, collections, Hilt, serialization |
+| `jvmti/` | the native agent — Rust cdylib over a hand-written JVMTI FFI, plus LSPlant/Dobby (git submodules under `jvmti/third_party/`) linked in statically for probes |
+| `cli/presets/` | probe presets (TOML): jank, looper, coroutines, db, network, lists, compose, startup |
+| `core/recipes/` | pattern guides: leaks, StateFlow, collections, Hilt, serialization, performance probes, Compose |
 | `SKILL.md` | the Claude Code playbook |
 
 ## Limitations
@@ -213,3 +248,9 @@ API). See "Project extensions" in [`SKILL.md`](SKILL.md).
 - `SharedFlow` exposes no "current value" — only `StateFlow` does.
 - Release builds refuse JVMTI attach unless the device is rooted — by design,
   the same rule debuggers follow.
+- Probe timings are for the build you probe. Debuggable ART runs with
+  different optimizations, so compare rankings and ratios, not absolute
+  milliseconds against release. Kotlin `suspend` functions are timed for
+  their synchronous prefix only.
+- LSPlant is LGPL-3.0 and Dobby Apache-2.0; both are linked into the
+  prebuilt `libheapstream.so`. heapstream itself stays MIT.

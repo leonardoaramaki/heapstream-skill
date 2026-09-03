@@ -2,7 +2,9 @@
 //! bar, post-mortem, and final summary — used by the non-TUI paths and after
 //! the TUI exits.
 
-use crate::stats::{fmt_bytes, heap_gauge, mem_status, sorted_rows, trend_of, ClassAgg, Rates, Sort};
+use crate::stats::{
+    fmt_bytes, heap_gauge, mem_status, sorted_rows, trend_of, ClassAgg, Rates, Sort,
+};
 use std::collections::HashMap;
 
 pub mod c {
@@ -29,13 +31,23 @@ pub fn table_lines(
     if rows.is_empty() {
         return vec![format!("  {}(no allocations seen yet){}", c::DIM, c::RESET)];
     }
-    let fqcn_w = rows.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(5).min(64);
+    let fqcn_w = rows
+        .iter()
+        .map(|(k, _)| k.chars().count())
+        .max()
+        .unwrap_or(5)
+        .min(64);
     let mut header = format!("{:<fqcn_w$}  {:>10}  {:>12}", "Class", "Count", "Bytes");
     if rates.is_some() {
         header.push_str(&format!("  {:>8}  trend", "Δ/s"));
     }
     let mut lines = vec![format!("{}{}{}", c::BOLD, header, c::RESET)];
-    let mut rule = format!("{}  {}  {}", "─".repeat(fqcn_w), "─".repeat(10), "─".repeat(12));
+    let mut rule = format!(
+        "{}  {}  {}",
+        "─".repeat(fqcn_w),
+        "─".repeat(10),
+        "─".repeat(12)
+    );
     if rates.is_some() {
         rule.push_str(&format!("  {}  {}", "─".repeat(8), "─".repeat(8)));
     }
@@ -53,7 +65,11 @@ pub fn table_lines(
         if let Some(rates) = rates {
             let info = rates.get(fqcn);
             let rate = info.map(|i| i.rate).unwrap_or(0.0);
-            let rate_s = if rate >= 0.5 { format!("{rate:.0}") } else { String::new() };
+            let rate_s = if rate >= 0.5 {
+                format!("{rate:.0}")
+            } else {
+                String::new()
+            };
             let (trend, tag) = trend_of(info);
             let trend = match tag {
                 "hot" => {
@@ -103,7 +119,12 @@ pub fn print_sites(sites: &HashMap<(String, Vec<String>), ClassAgg>, top: usize)
             println!("      {}at{} {}", c::DIM, c::RESET, frame);
         }
         if stack.len() > MAX_FRAMES {
-            println!("      {}… +{} frames{}", c::DIM, stack.len() - MAX_FRAMES, c::RESET);
+            println!(
+                "      {}… +{} frames{}",
+                c::DIM,
+                stack.len() - MAX_FRAMES,
+                c::RESET
+            );
         }
     }
 }
@@ -112,13 +133,21 @@ pub fn print_sites(sites: &HashMap<(String, Vec<String>), ClassAgg>, top: usize)
 /// heap's growth toward its effective limit (heapgrowthlimit / heapsize
 /// with largeHeap — distance to OOM) when the agent reports it, falling
 /// back to the anon+swap footprint out of device RAM.
-pub fn mem_bar(mem: Option<crate::agent::MemSample>, baseline_kb: Option<u64>, width: usize) -> String {
+pub fn mem_bar(
+    mem: Option<crate::agent::MemSample>,
+    baseline_kb: Option<u64>,
+    width: usize,
+) -> String {
     match mem_status(mem, baseline_kb) {
         None => String::new(),
         Some((text, anon_frac)) => {
             let frac = heap_gauge(mem).map(|(_, f)| f).unwrap_or(anon_frac);
             let filled = ((frac.clamp(0.0, 1.0) * width as f64).round() as usize).min(width);
-            format!("{text}  [{}{}]", "█".repeat(filled), "░".repeat(width - filled))
+            format!(
+                "{text}  [{}{}]",
+                "█".repeat(filled),
+                "░".repeat(width - filled)
+            )
         }
     }
 }

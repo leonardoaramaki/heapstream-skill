@@ -24,6 +24,8 @@ When investigating a new app:
 | [`kotlinx-serialization.md`](kotlinx-serialization.md) | Reading `JsonElement` / `JsonPrimitive` content |
 | [`invoke-methods.md`](invoke-methods.md) | Calling no-arg methods, parsing tag responses |
 | [`alloc-stream.md`](alloc-stream.md) | Realtime allocation streaming — "what's allocating right now" |
+| [`probe-perf.md`](probe-perf.md) | Performance probes — timing any method, presets, classification of bottlenecks |
+| [`compose-perf.md`](compose-perf.md) | Compose recompositions, unstable models, state writes per frame |
 
 ## Building blocks (`core/lib.py`)
 

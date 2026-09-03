@@ -1,0 +1,23 @@
+name = "network"
+description = "OkHttp calls: synchronous execute and the interceptor chain, with the call rendered"
+report = "histogram"
+
+[[target]]
+class = "okhttp3.internal.connection.RealCall"
+method = "execute"
+label = "OkHttp execute"
+slow_ms = 200
+fingerprint = true
+stack = 8
+optional = true
+show_args = [{ index = 0, as = "string", name = "call" }]
+
+[[target]]
+class = "okhttp3.internal.connection.RealCall"
+method = "getResponseWithInterceptorChain"
+label = "OkHttp interceptor chain"
+slow_ms = 200
+fingerprint = true
+stack = 8
+optional = true
+show_args = [{ index = 0, as = "string", name = "call" }]

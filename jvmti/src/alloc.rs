@@ -74,6 +74,12 @@ static FILTER: std::sync::atomic::AtomicPtr<Filter> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// True while an ALLOC_STREAM is running (probe.rs consults this before
+/// turning the VMObjectAlloc event off).
+pub fn stream_active() -> bool {
+    ACTIVE.load(Ordering::SeqCst)
+}
 static SAMPLE: AtomicU64 = AtomicU64::new(1);
 static SEEN: AtomicU64 = AtomicU64::new(0);
 static STACK_DEPTH: AtomicU64 = AtomicU64::new(0); // 0 = no stack capture
@@ -83,7 +89,7 @@ static STATE: Mutex<Option<AllocState>> = Mutex::new(None);
 static METHOD_NAMES: Mutex<Option<std::collections::HashMap<usize, String>>> = Mutex::new(None);
 
 /// Resolve one stack frame to "pkg.Class.method", memoized.
-unsafe fn frame_name(jvmti: Jvmti, jni: *mut JNIEnv, method: jni_sys::jmethodID) -> String {
+pub unsafe fn frame_name(jvmti: Jvmti, jni: *mut JNIEnv, method: jni_sys::jmethodID) -> String {
     let key = method as usize;
     {
         let Ok(guard) = METHOD_NAMES.lock() else {
@@ -129,6 +135,11 @@ pub unsafe extern "C" fn on_vm_object_alloc(
     object_klass: jclass,
     size: jlong,
 ) {
+    // Per-thread allocation bytes for probes (probe.rs) — cheap thread-local
+    // add, only while some probe asked for it.
+    if crate::probe::ALLOC_COUNTING.load(Ordering::Relaxed) {
+        crate::probe::note_alloc(size);
+    }
     if !ACTIVE.load(Ordering::Relaxed) {
         return;
     }
@@ -273,8 +284,15 @@ fn read_java_heap_kb() -> Option<(u64, u64)> {
 /// The app's native (malloc) heap usage in kB, from bionic's mallinfo —
 /// the same source as android.os.Debug.getNativeHeapAllocatedSize().
 fn read_native_heap_kb() -> u64 {
-    let info = unsafe { libc::mallinfo() };
-    info.uordblks as u64 / 1024
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        let info = unsafe { libc::mallinfo() };
+        info.uordblks as u64 / 1024
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    {
+        0
+    }
 }
 
 /// Send a "MEM <rss_anon_kb> <swap_kb> <mem_total_kb> <java_heap_kb>
@@ -282,7 +300,7 @@ fn read_native_heap_kb() -> u64 {
 /// app's heap split (managed + malloc) and the managed heap's effective
 /// growth limit; older clients ignore the extra tokens.
 /// Returns false when the client is gone.
-fn send_mem_line(fd: c_int) -> bool {
+pub fn send_mem_line(fd: c_int) -> bool {
     match read_mem_stats() {
         Some((anon, swap, total)) => {
             let (java, java_limit) = read_java_heap_kb().unwrap_or((0, 0));
@@ -491,9 +509,12 @@ pub unsafe fn cmd_alloc_stream(jvmti: Jvmti, fd: c_int, args: &str) {
         }
     }
 
-    // Stop events first so the ring quiesces, then flush what's left.
+    // Stop events first so the ring quiesces, then flush what's left. Keep
+    // the event on if a probe still counts allocation bytes.
     ACTIVE.store(false, Ordering::SeqCst);
-    jvmti.set_event_notification_mode(JVMTI_DISABLE, JVMTI_EVENT_VM_OBJECT_ALLOC);
+    if !crate::probe::ALLOC_COUNTING.load(Ordering::SeqCst) {
+        jvmti.set_event_notification_mode(JVMTI_DISABLE, JVMTI_EVENT_VM_OBJECT_ALLOC);
+    }
 
     if !client_gone {
         if let Some(n) = drain_ring(fd) {

@@ -1,0 +1,6 @@
+[submodule "jvmti/third_party/LSPlant"]
+	path = jvmti/third_party/LSPlant
+	url = https://github.com/LSPosed/LSPlant.git
+[submodule "jvmti/third_party/Dobby"]
+	path = jvmti/third_party/Dobby
+	url = https://github.com/LSPosed/Dobby.git

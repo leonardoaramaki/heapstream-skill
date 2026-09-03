@@ -99,11 +99,15 @@ impl Stats {
         *self.window.entry(ev.fqcn.clone()).or_default() += 1;
         let bucket = (63 - ev.size.max(1).leading_zeros() as usize).min(self.size_hist.len() - 1);
         self.size_hist[bucket] += 1;
-        if self.thread_counts.len() < THREAD_TRACK_CAP || self.thread_counts.contains_key(&ev.thread)
+        if self.thread_counts.len() < THREAD_TRACK_CAP
+            || self.thread_counts.contains_key(&ev.thread)
         {
             *self.thread_counts.entry(ev.thread.clone()).or_default() += 1;
         } else {
-            *self.thread_counts.entry("(other threads)".into()).or_default() += 1;
+            *self
+                .thread_counts
+                .entry("(other threads)".into())
+                .or_default() += 1;
         }
         if !ev.stack.is_empty() {
             let s = self
@@ -140,7 +144,8 @@ impl Stats {
                     let growth = rate / prev.max(0.5);
                     growth_now.insert(fqcn.clone(), growth);
                     if wcount >= HOT_MIN_EVENTS && growth >= 2.0 {
-                        self.hot_hold.insert(fqcn.clone(), (Some(growth), HOT_STICKY));
+                        self.hot_hold
+                            .insert(fqcn.clone(), (Some(growth), HOT_STICKY));
                     }
                     self.ema.insert(fqcn.clone(), 0.6 * prev + 0.4 * rate);
                 }
@@ -157,7 +162,11 @@ impl Stats {
         let mut rates: Rates = HashMap::with_capacity(self.ema.len());
         for (fqcn, &smoothed) in &self.ema {
             let info = match self.hot_hold.get(fqcn) {
-                Some(&(g, _)) => RateInfo { rate: smoothed, growth: g, hot: true },
+                Some(&(g, _)) => RateInfo {
+                    rate: smoothed,
+                    growth: g,
+                    hot: true,
+                },
                 None => RateInfo {
                     rate: smoothed,
                     growth: growth_now.get(fqcn).copied(),
@@ -195,7 +204,10 @@ pub fn sorted_rows(
             Sort::Count => (a.count as f64, a.bytes as f64, 0.0),
             Sort::Bytes => (a.bytes as f64, a.count as f64, 0.0),
             Sort::Rate => {
-                let r = rates.and_then(|r| r.get(fqcn)).map(|r| r.rate).unwrap_or(0.0);
+                let r = rates
+                    .and_then(|r| r.get(fqcn))
+                    .map(|r| r.rate)
+                    .unwrap_or(0.0);
                 (r, a.bytes as f64, 0.0)
             }
             Sort::Growth => match rates.and_then(|r| r.get(fqcn)) {
@@ -216,7 +228,9 @@ pub fn sorted_rows(
     rows.sort_by(|a, b| {
         let (a1, a2, a3) = key(&a.0, &a.1);
         let (b1, b2, b3) = key(&b.0, &b.1);
-        b1.total_cmp(&a1).then(b2.total_cmp(&a2)).then(b3.total_cmp(&a3))
+        b1.total_cmp(&a1)
+            .then(b2.total_cmp(&a2))
+            .then(b3.total_cmp(&a3))
     });
     rows.truncate(top);
     rows
@@ -244,7 +258,11 @@ pub fn mem_status(
 ) -> Option<(String, f64)> {
     let m = mem?;
     let used_kb = m.anon_kb + m.swap_kb;
-    let frac = if m.total_kb > 0 { used_kb as f64 / m.total_kb as f64 } else { 0.0 };
+    let frac = if m.total_kb > 0 {
+        used_kb as f64 / m.total_kb as f64
+    } else {
+        0.0
+    };
     let mut text = format!(
         "anon+swap {} / {} ({:.1}%)",
         fmt_bytes((used_kb * 1024) as i64),
@@ -253,7 +271,11 @@ pub fn mem_status(
     );
     if let Some(base) = baseline_kb {
         let delta = (used_kb as i64 - base as i64) * 1024;
-        text.push_str(&format!("  Δ{}{}", if delta >= 0 { "+" } else { "" }, fmt_bytes(delta)));
+        text.push_str(&format!(
+            "  Δ{}{}",
+            if delta >= 0 { "+" } else { "" },
+            fmt_bytes(delta)
+        ));
     }
     match (m.java_kb, m.native_kb, m.java_limit_kb) {
         (Some(java), Some(native), Some(limit)) => text.push_str(&format!(
@@ -290,7 +312,10 @@ pub fn heap_gauge(mem: Option<crate::agent::MemSample>) -> Option<(String, f64)>
         frac * 100.0
     );
     if let Some(native) = m.native_kb {
-        text.push_str(&format!("  ·  native {}", fmt_bytes((native * 1024) as i64)));
+        text.push_str(&format!(
+            "  ·  native {}",
+            fmt_bytes((native * 1024) as i64)
+        ));
     }
     Some((text, frac))
 }
@@ -298,7 +323,9 @@ pub fn heap_gauge(mem: Option<crate::agent::MemSample>) -> Option<(String, f64)>
 /// Trend cell for a class: (text, style tag) where the tag is one of
 /// "hot" (red), "up" (yellow), "down" (dim), "" (none).
 pub fn trend_of(info: Option<&RateInfo>) -> (String, &'static str) {
-    let Some(i) = info else { return (String::new(), "") };
+    let Some(i) = info else {
+        return (String::new(), "");
+    };
     if i.hot && i.growth.is_none() {
         ("▲ new".into(), "hot")
     } else if i.hot {

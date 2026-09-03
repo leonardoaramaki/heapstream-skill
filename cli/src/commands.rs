@@ -118,9 +118,14 @@ pub fn cmd_instances(package: &str, port: u16, fqcn: &str, limit: u64) -> Result
             println!("{tag:>12}  {:>10}", fmt_bytes(*size as i64));
         }
         let shown = instances.len() as u64;
-        let mut summary = format!("{shown} of {total} instances, {} total", fmt_bytes(total_bytes as i64));
+        let mut summary = format!(
+            "{shown} of {total} instances, {} total",
+            fmt_bytes(total_bytes as i64)
+        );
         if shown < total {
-            summary.push_str(&format!(" (showing first {shown}, use --limit to see more)"));
+            summary.push_str(&format!(
+                " (showing first {shown}, use --limit to see more)"
+            ));
         }
         println!("\n{}{summary}{}", c::DIM, c::RESET);
         Ok(())
@@ -172,7 +177,11 @@ pub fn cmd_methods(package: &str, port: u16, tag: u64) -> Result<()> {
             };
             println!(
                 "  {modifier}{}{}  {}from {}{}",
-                m.name, m.signature, c::DIM, m.declaring_class, c::RESET
+                m.name,
+                m.signature,
+                c::DIM,
+                m.declaring_class,
+                c::RESET
             );
         }
         println!("\n{}{} methods{}", c::DIM, methods.len(), c::RESET);
@@ -210,7 +219,10 @@ pub fn cmd_retainers(package: &str, port: u16, tag: u64, limit: u64) -> Result<(
         let kind_w = rows.iter().map(|r| r.kind.len()).max().unwrap_or(0);
         for r in &rows {
             let (tag_disp, cls) = if r.is_root() {
-                (format!("{}—{}", c::DIM, c::RESET), format!("{}(GC root){}", c::DIM, c::RESET))
+                (
+                    format!("{}—{}", c::DIM, c::RESET),
+                    format!("{}(GC root){}", c::DIM, c::RESET),
+                )
             } else {
                 (
                     format!("tag={}", r.referrer_tag),
@@ -219,7 +231,11 @@ pub fn cmd_retainers(package: &str, port: u16, tag: u64, limit: u64) -> Result<(
                 )
             };
             let kind_color = if r.is_root() { c::CYAN } else { c::BLUE };
-            println!("  {kind_color}{:<kind_w$}{}  {tag_disp:<14}  {cls}", r.kind, c::RESET);
+            println!(
+                "  {kind_color}{:<kind_w$}{}  {tag_disp:<14}  {cls}",
+                r.kind,
+                c::RESET
+            );
         }
         let shown = rows.len() as u64;
         let s = if shown != 1 { "s" } else { "" };
@@ -262,7 +278,10 @@ pub fn cmd_attach(package: &str, port: u16) -> Result<()> {
         if upper == "QUIT" {
             break;
         }
-        let result = if matches!(upper.as_str(), "LIST_CLASSES" | "INSTANCES" | "FIELDS" | "METHODS" | "STATICS" | "RETAINERS") {
+        let result = if matches!(
+            upper.as_str(),
+            "LIST_CLASSES" | "INSTANCES" | "FIELDS" | "METHODS" | "STATICS" | "RETAINERS"
+        ) {
             conn.send_command_multiline(cmd).map(|(lines, end)| {
                 for l in lines {
                     println!("{l}");
@@ -290,7 +309,10 @@ pub fn cmd_build(abi: Option<&str>) -> Result<()> {
     if let Some(abi) = abi {
         cmd.arg(abi);
     }
-    let status = cmd.current_dir(root.join("jvmti")).status().context("running build.sh")?;
+    let status = cmd
+        .current_dir(root.join("jvmti"))
+        .status()
+        .context("running build.sh")?;
     anyhow::ensure!(status.success(), "agent build failed");
     Ok(())
 }
@@ -299,7 +321,10 @@ pub fn cmd_build(abi: Option<&str>) -> Result<()> {
 
 fn first_uint(s: &str) -> Option<u64> {
     let start = s.find(|ch: char| ch.is_ascii_digit())?;
-    let digits: String = s[start..].chars().take_while(char::is_ascii_digit).collect();
+    let digits: String = s[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
     digits.parse().ok()
 }
 
@@ -307,7 +332,11 @@ fn first_uint(s: &str) -> Option<u64> {
 /// Why not fields()? On Object[] arrays that returns ART shadow fields, not
 /// the elements — always go through the iterator for list contents.
 pub fn list_elements(conn: &mut AgentConnection, list_tag: u64) -> Vec<u64> {
-    let Some(iter_tag) = conn.invoke(list_tag, "iterator").ok().and_then(|r| first_uint(&r)) else {
+    let Some(iter_tag) = conn
+        .invoke(list_tag, "iterator")
+        .ok()
+        .and_then(|r| first_uint(&r))
+    else {
         return Vec::new();
     };
     let mut tags = Vec::new();
@@ -317,7 +346,11 @@ pub fn list_elements(conn: &mut AgentConnection, list_tag: u64) -> Vec<u64> {
             Ok(_) => {}
             Err(_) => break,
         }
-        match conn.invoke(iter_tag, "next").ok().and_then(|r| first_uint(&r)) {
+        match conn
+            .invoke(iter_tag, "next")
+            .ok()
+            .and_then(|r| first_uint(&r))
+        {
             Some(t) => tags.push(t),
             None => break,
         }
@@ -328,10 +361,18 @@ pub fn list_elements(conn: &mut AgentConnection, list_tag: u64) -> Vec<u64> {
 /// Yield (key_tag, value_tag) per LinkedHashMap entry, insertion order.
 /// Walks the head→after chain (bucket arrays aren't readable via JVMTI field
 /// queries); visited-set guards against circular chains.
-pub fn linked_hash_map_entries(conn: &mut AgentConnection, map_tag: u64) -> Vec<(Option<u64>, Option<u64>)> {
+pub fn linked_hash_map_entries(
+    conn: &mut AgentConnection,
+    map_tag: u64,
+) -> Vec<(Option<u64>, Option<u64>)> {
     let mut out = Vec::new();
-    let Ok(fields) = conn.fields(map_tag) else { return out };
-    let mut entry = fields.iter().find(|f| f.name == "head").and_then(|f| f.ref_tag);
+    let Ok(fields) = conn.fields(map_tag) else {
+        return out;
+    };
+    let mut entry = fields
+        .iter()
+        .find(|f| f.name == "head")
+        .and_then(|f| f.ref_tag);
     let mut visited = std::collections::HashSet::new();
     while let Some(tag) = entry {
         if !visited.insert(tag) {

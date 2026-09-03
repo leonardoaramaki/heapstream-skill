@@ -1,0 +1,12 @@
+name = "coroutines"
+description = "Coroutine slices: DispatchedTask.run duration per continuation class (names the launching function)"
+report = "histogram"
+
+[[target]]
+class = "kotlinx.coroutines.DispatchedTask"
+method = "run"
+label = "coroutine slice"
+slow_ms = 4
+stack = 8
+optional = true
+show_args = [{ index = 0, as = "class", name = "continuation" }]

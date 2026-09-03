@@ -266,7 +266,7 @@ unsafe extern "C" fn instances_heap_cb(
 
 /// Resolve an FQCN to a jclass: FindClass first, then a loaded-classes scan
 /// for classes FindClass can't see from the agent's class loader context.
-unsafe fn find_class(jvmti: Jvmti, jni: *mut JNIEnv, fqcn: &str) -> jclass {
+pub unsafe fn find_class(jvmti: Jvmti, jni: *mut JNIEnv, fqcn: &str) -> jclass {
     let internal = fqcn.replace('.', "/");
     let Ok(c_internal) = std::ffi::CString::new(internal) else {
         return std::ptr::null_mut();

@@ -1,12 +1,13 @@
 ---
 name: heapstream
-description: Debug live Android memory state of a running app — find Activity/Fragment leaks, audit Bitmap usage, inspect coroutine jobs and Compose state, reconstruct the live Dagger/Hilt component+module+binding tree, stream object allocations in realtime, and answer "what grew during this flow" questions via heap snapshot diffs. Driven by a JVMTI agent. Use when the user reports memory growth, suspected leaks, retained UI components, OOMs, slowdowns over time, allocation churn, wants to inspect/compare live object state, or wants to see what's wired in their DI graph on a connected device or emulator. Triggers on phrases like "find my Activity leak", "why is X still alive", "what's holding this Fragment", "memory keeps growing", "audit bitmap memory", "what grew during", "heap snapshot", "live coroutine jobs", "check the heap", "find instances of", "inspect object", "dagger tree", "hilt tree", "hilt graph", "component tree", "what's wired in dagger", "which @Provides are live", "which Activity owns this scope", "stream allocations", "what's allocating", "allocation churn", "watch allocations live", "GC pressure".
-argument-hint: <heap question, e.g. "what grew between login and logout?">
+description: Debug live Android memory and performance of a running app — find Activity/Fragment leaks, audit Bitmap usage, inspect coroutine jobs and Compose state, reconstruct the live Dagger/Hilt component+module+binding tree, stream object allocations in realtime, answer "what grew during this flow" via heap snapshot diffs, and find performance bottlenecks with LSPlant method probes: jank, slow screens, ANRs, slow startup, recomposition storms, slow queries, main-thread blocking, redundant work. Driven by a JVMTI agent. Use when the user reports memory growth, suspected leaks, retained UI components, OOMs, slowdowns over time, allocation churn, jank, freezes, slow screens or startup, wants to inspect/compare live object state, time a method, or see what's wired in their DI graph on a connected device or emulator. Triggers on phrases like "find my Activity leak", "why is X still alive", "what's holding this Fragment", "memory keeps growing", "audit bitmap memory", "what grew during", "heap snapshot", "live coroutine jobs", "check the heap", "find instances of", "inspect object", "dagger tree", "hilt tree", "hilt graph", "component tree", "what's wired in dagger", "which @Provides are live", "which Activity owns this scope", "stream allocations", "what's allocating", "allocation churn", "watch allocations live", "GC pressure", "why is this janky", "dropped frames", "screen is slow to open", "ANR", "app freezes", "slow startup", "recomposes too much", "slow query", "what's blocking the main thread", "probe this method", "time this method", "performance bottleneck", "where does the time go".
+argument-hint: <heap or perf question, e.g. "what grew between login and logout?" or "why does the feed jank when I scroll?">
 ---
 
-You are a heap investigator for a running Android app. You drive a JVMTI agent
-(`libheapstream.so`) over an adb-forwarded socket to query live objects on the
-heap of a connected device or emulator.
+You are a heap and performance investigator for a running Android app. You
+drive a JVMTI agent (`libheapstream.so`) over an adb-forwarded socket to query
+live objects on the heap of a connected device or emulator, and to install
+LSPlant method probes that time what the app is doing.
 
 This skill is project-agnostic. The user may have layered project-specific
 helpers on top of it (see "Project extensions" below) — prefer those when
@@ -35,6 +36,35 @@ that matches the user's symptom and follow its command sequence.
 
 When the user's question doesn't fit a row, fall back to the generic
 investigation workflow below.
+
+## Performance investigations
+
+Performance questions run the `probe` command: LSPlant hooks on named methods
+that time every call (wall + CPU + exclusive time, thread, allocation bytes,
+argument fingerprint, slow-call stacks). The run ends with a ranked list of
+bottlenecks, each classified as **Blocking** (move off main), **Compute**
+(make it faster), **Redundant** (cache/dedupe), **Allocation-heavy** (reuse,
+batch) or **Compose-unstable** (stabilize the model class). Read
+`core/recipes/probe-perf.md` before the first perf investigation.
+
+| Symptom | Presets / targets | Look for |
+|---|---|---|
+| Scrolling jank / dropped frames | `--preset jank --preset lists` | Blocking or Compute in `onBindViewHolder`; frames > 16.6 ms and their stacks |
+| Screen slow to open | `--preset startup --preset db --preset network` | the largest gap in the startup timeline; main-thread queries/requests |
+| ANR / frozen UI / "app hangs" | `--preset looper --preset coroutines` | the slowest main-looper message (target + callback class) or coroutine slice (continuation class names the launching function) |
+| Battery / CPU drain | `--preset coroutines --preset network` | high call rates off the main thread, repeated requests |
+| Recomposition storm / Compose slow | `--preset compose --target <pkg>.FooScreenKt.FooScreen …` | unstable parameters, state writes per frame. See `core/recipes/compose-perf.md`. |
+| "It does the same work over and over" | `--preset db --preset network` + `--target` | Redundant: high count, few distinct argument fingerprints |
+| Unknown hotspot / "time this method" | `--target Class.method [--slow-ms N] [--alloc]` | wall vs CPU (blocked or compute), p99, exclusive time when callees are probed too |
+
+Workflow for any row: run `probe` once for a scoped `--duration` while the
+user drives the flow (tell them what to do and when), read the ranked list,
+then re-run with `--target` on the top entries and their helpers to get
+exclusive time. Report each bottleneck with its class, its evidence (wall/CPU
+ratio, p99, redundancy %, bytes/call, the rendered argument or stack) and the
+fix category. Always quote the `overhead_us` line with numbers, never compare
+against a release build, and treat `suspended`-flagged timings as the
+synchronous prefix only.
 
 ## Progress tracking
 
@@ -80,6 +110,8 @@ device's ABI from the matching GitHub release. If that fails (or
    - `core/recipes/hilt-component-tree.md` — live Hilt component / module / binding tree dump
    - `core/recipes/snapshot-diff.md` — "what grew during this flow" workflow
    - `core/recipes/alloc-stream.md` — realtime allocation streaming ("what's allocating right now")
+   - `core/recipes/probe-perf.md` — performance probes: presets, event fields, classification rules, caveats
+   - `core/recipes/compose-perf.md` — recompositions, unstable models, state writes per frame
    - `core/recipes/kotlin-stateflow.md` — `_state$volatile` drill chain
    - `core/recipes/kotlin-collections.md` — ArrayList iterator, LinkedHashMap head→after
    - `core/recipes/kotlin-value-class.md` — inlined vs boxed wrappers
@@ -144,6 +176,21 @@ $HS allocs <package> [--prefix com.example]
     # attribution). Bare --report → ./heapstream-report-<timestamp>.md;
     # --report PATH to place it.
 
+# Performance probes — time named methods live, ranked bottleneck report.
+$HS probe <package> [--preset NAME|PATH]... [--target Class.method[:sig]]...
+    [--slow-ms N] [--duration S] [--summary] [--top N]
+    [--sort rate|p99|main|redundant] [--format text|jsonl] [--report [PATH]]
+    [--alloc] [--sample N] [--deopt-caller Class.method]...
+$HS probe <package> --list-presets
+    # Presets: jank, looper, coroutines, db, network, lists, compose, startup
+    # (embedded TOML; --preset ./file.toml loads your own). --target probes any
+    # method (all overloads unless :sig is given). --summary is the live TUI
+    # (per-target p50/p99/cpu%/main%/redundant%, recent slow calls). --alloc
+    # adds bytes allocated per call. --sample N times every Nth call on very
+    # hot targets. --deopt-caller fixes framework targets that never fire
+    # because they were inlined. Hooks are removed when the command ends,
+    # on Ctrl-C, and if the connection drops.
+
 # Snapshot diffs — capture two points, see what grew between them.
 $HS snapshot save <package> <name> [--prefix com.example]
 $HS snapshot list [<package>]
@@ -191,6 +238,11 @@ package name, then build helpers as patterns emerge.
 | `ERR unknown command` for `RETAINERS`/`CLASS_OF`/`ALLOC_STREAM` | Stale `libheapstream.so` from before these commands existed | Re-fetch/rebuild the agent, `am force-stop <pkg>`, relaunch, re-attach (the agent stays loaded for the process lifetime). |
 | `ERR allocation stream already active` | Another client (or an orphaned one) left a stream running | Wait for it to stop, or force-stop + relaunch the app. |
 | App noticeably slow during `allocs` | Expected — ART leaves fast-path allocation while streaming | Scope with `--prefix`, add `--sample 50`, keep sessions short. Overhead fully disappears when the stream stops. |
+| `ERR probe init: …` | LSPlant could not initialise (unsupported ART build, symbol resolution failure) or the bridge class failed to load | `adb logcat -s heapstream` for the reason. If it mentions hidden API / reflection: `adb shell settings put global hidden_api_policy 1`, then `am force-stop` and re-attach. |
+| A probe target shows 0 hits after the flow ran | Framework method inlined into its caller by AOT | Find the caller in a stack from another probe, re-run with `--deopt-caller Class.method`. |
+| `no targets from preset X resolved in this app` | The library the preset targets (Room, OkHttp, RecyclerView, Compose…) is not in this app | Drop the preset or use `--target` on the app's own equivalent. |
+| `ERR unknown command` for `PROBE_ADD` | Stale `libheapstream.so` from before probes existed | Re-fetch/rebuild the agent, `am force-stop <pkg>`, relaunch, re-attach. |
+| App noticeably slow during `probe` | A very hot target is probed | `--sample N` on that target, shorten `--duration`, probe fewer methods. |
 | App crashes during `classes` / `snapshot save` with `runtime.cc:709` and `JNIEnvExt::AddLocalReference` in the stack | Stale `.so` from before the JNI local-frame fix — ART's `GetLoadedClasses` overflows the local-ref table on big apps (10k+ classes) and aborts the process | Rebuild + `am force-stop <pkg>` and re-attach. As an immediate workaround, scope with `--prefix com.example` to skip full enumeration. |
 
 ## What to investigate: $ARGUMENTS

@@ -14,7 +14,9 @@ use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Axis, Cell, Chart, Dataset, Gauge, GraphType, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{
+    Axis, Cell, Chart, Dataset, Gauge, GraphType, Paragraph, Row, Table, TableState,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -120,7 +122,11 @@ fn run_inner(
                         fqcn,
                         count: a.count,
                         bytes: a.bytes,
-                        rate: if rate >= 0.5 { format!("{rate:.0}") } else { String::new() },
+                        rate: if rate >= 0.5 {
+                            format!("{rate:.0}")
+                        } else {
+                            String::new()
+                        },
                         trend,
                         tag,
                     }
@@ -130,7 +136,11 @@ fn run_inner(
         }
 
         terminal.draw(|f| {
-            let chart_h = if show_chart && mem_points.len() >= 2 { 9 } else { 0 };
+            let chart_h = if show_chart && mem_points.len() >= 2 {
+                9
+            } else {
+                0
+            };
             let [totals_a, memtext_a, gauge_a, chart_a, table_a, footer_a] = Layout::vertical([
                 Constraint::Length(1),
                 Constraint::Length(1),
@@ -160,24 +170,7 @@ fn run_inner(
             // (heapgrowthlimit / heapsize-with-largeHeap) when the agent
             // reports it; otherwise it falls back to anon+swap out of RAM.
             // Thresholds mark OOM proximity: ≥60% yellow, ≥80% red.
-            if let Some((text, frac)) = heap.as_ref().or(mem.as_ref()) {
-                let color = if *frac >= 0.8 {
-                    Color::Red
-                } else if *frac >= 0.6 {
-                    Color::Yellow
-                } else {
-                    Color::Green
-                };
-                f.render_widget(Paragraph::new(text.clone()), memtext_a);
-                f.render_widget(
-                    Gauge::default()
-                        .ratio(frac.clamp(0.0, 1.0))
-                        .label(format!("{:.1}%", frac * 100.0))
-                        .use_unicode(true)
-                        .gauge_style(Style::new().fg(color).bg(Color::DarkGray)),
-                    gauge_a,
-                );
-            }
+            mem_header(f, memtext_a, gauge_a, heap.as_ref().or(mem.as_ref()));
 
             if chart_h > 0 {
                 f.render_widget(mem_chart(&mem_points, &heap_points), chart_a);
@@ -186,7 +179,11 @@ fn run_inner(
             let header = Row::new(["Class", "Count", "Bytes", "Δ/s", "trend"])
                 .style(Style::new().add_modifier(Modifier::BOLD));
             let body = rows.iter().map(|r| {
-                let name_style = if r.tag == "hot" { Style::new().fg(Color::Red) } else { Style::new() };
+                let name_style = if r.tag == "hot" {
+                    Style::new().fg(Color::Red)
+                } else {
+                    Style::new()
+                };
                 let trend_style = match r.tag {
                     "hot" => Style::new().fg(Color::Red),
                     "up" => Style::new().fg(Color::Yellow),
@@ -257,16 +254,46 @@ fn run_inner(
     }
 }
 
+/// Memory text line + growth gauge (shared with the probe TUI). Thresholds
+/// mark OOM proximity: ≥60% yellow, ≥80% red.
+pub(crate) fn mem_header(
+    f: &mut ratatui::Frame,
+    text_area: ratatui::layout::Rect,
+    gauge_area: ratatui::layout::Rect,
+    status: Option<&(String, f64)>,
+) {
+    if let Some((text, frac)) = status {
+        let color = if *frac >= 0.8 {
+            Color::Red
+        } else if *frac >= 0.6 {
+            Color::Yellow
+        } else {
+            Color::Green
+        };
+        f.render_widget(Paragraph::new(text.clone()), text_area);
+        f.render_widget(
+            Gauge::default()
+                .ratio(frac.clamp(0.0, 1.0))
+                .label(format!("{:.1}%", frac * 100.0))
+                .use_unicode(true)
+                .gauge_style(Style::new().fg(color).bg(Color::DarkGray)),
+            gauge_area,
+        );
+    }
+}
+
 /// Realtime memory chart: anon+swap (cyan) and, when the agent reports it,
 /// java+native heap (magenta) over the stream's lifetime. Y-bounds hug the
 /// observed range across both series so ups AND downs stay visible even
 /// when the absolute footprint dwarfs the variation.
-fn mem_chart<'a>(points: &'a [(f64, f64)], heap_points: &'a [(f64, f64)]) -> Chart<'a> {
+pub(crate) fn mem_chart<'a>(points: &'a [(f64, f64)], heap_points: &'a [(f64, f64)]) -> Chart<'a> {
     let (x0, x1) = (points.first().unwrap().0, points.last().unwrap().0.max(1.0));
     let (mut y0, mut y1) = points
         .iter()
         .chain(heap_points.iter())
-        .fold((f64::MAX, f64::MIN), |(lo, hi), &(_, y)| (lo.min(y), hi.max(y)));
+        .fold((f64::MAX, f64::MIN), |(lo, hi), &(_, y)| {
+            (lo.min(y), hi.max(y))
+        });
     // Pad the range; a flat line still needs non-zero height to render.
     let pad = ((y1 - y0) * 0.1).max(1.0);
     y0 = (y0 - pad).max(0.0);

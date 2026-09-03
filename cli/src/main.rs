@@ -7,15 +7,24 @@
 
 mod adb;
 mod agent;
+mod classify;
 mod commands;
 mod hilt;
+mod presets;
+mod probe;
+mod probe_render;
+mod probe_report;
+mod probe_tui;
 mod render;
 mod report;
 mod snapshot;
 mod stats;
 mod tui;
 
-use agent::{alloc_stream_cmd, parse_alloc_line, parse_mem_line, AgentConnection, AllocEvent, MemSample, DEFAULT_PORT};
+use agent::{
+    alloc_stream_cmd, parse_alloc_line, parse_mem_line, AgentConnection, AllocEvent, MemSample,
+    DEFAULT_PORT,
+};
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use render::c;
@@ -26,7 +35,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Parser)]
-#[command(name = "heapstream", version, about = "JVMTI agent driver for realtime Android allocation streaming")]
+#[command(
+    name = "heapstream",
+    version,
+    about = "JVMTI agent driver for realtime Android allocation streaming and method probes"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Cmd,
@@ -57,6 +70,12 @@ enum Cmd {
     /// aggregate. While streaming, ART leaves its fast-path allocators, so
     /// expect the app to slow down — scope with --prefix and/or --sample.
     Allocs(AllocsArgs),
+    /// Time named methods live (LSPlant hooks) and rank performance
+    /// bottlenecks: blocking, compute, redundant, allocation-heavy,
+    /// Compose-unstable. Presets cover jank, looper, coroutines, db,
+    /// network, lists, compose and startup; --target adds any method.
+    /// Hooks are removed when the command exits.
+    Probe(probe::ProbeArgs),
     /// Build the JVMTI agent .so (requires Rust toolchain + Android NDK)
     Build {
         #[arg(long, value_parser = ["arm64-v8a", "armeabi-v7a", "x86_64"])]
@@ -280,7 +299,14 @@ fn main() {
     let cli = Cli::parse();
     let needs_device = !matches!(
         cli.command,
-        Cmd::Build { .. } | Cmd::Snapshot { cmd: SnapshotCmd::List { .. } | SnapshotCmd::Diff { .. } }
+        Cmd::Build { .. }
+            | Cmd::Probe(probe::ProbeArgs {
+                list_presets: true,
+                ..
+            })
+            | Cmd::Snapshot {
+                cmd: SnapshotCmd::List { .. } | SnapshotCmd::Diff { .. }
+            }
     );
     let result = (|| -> Result<()> {
         if needs_device {
@@ -288,54 +314,75 @@ fn main() {
         }
         match cli.command {
             Cmd::Allocs(args) => cmd_allocs(args),
+            Cmd::Probe(args) => probe::cmd_probe(args),
             Cmd::Build { abi } => commands::cmd_build(abi.as_deref()),
             Cmd::Attach(t) => commands::cmd_attach(&t.package, t.port),
             Cmd::Ping(t) => commands::cmd_ping(&t.package, t.port),
             Cmd::Classes { target: t, prefix } => {
                 commands::cmd_classes(&t.package, t.port, prefix.as_deref())
             }
-            Cmd::Instances { target: t, fqcn, limit } => {
-                commands::cmd_instances(&t.package, t.port, &fqcn, limit)
-            }
+            Cmd::Instances {
+                target: t,
+                fqcn,
+                limit,
+            } => commands::cmd_instances(&t.package, t.port, &fqcn, limit),
             Cmd::Fields(a) => commands::cmd_fields(&a.target.package, a.target.port, a.tag),
             Cmd::Statics(a) => commands::cmd_statics(&a.target.package, a.target.port, a.tag),
             Cmd::String(a) => commands::cmd_string(&a.target.package, a.target.port, a.tag),
             Cmd::Methods(a) => commands::cmd_methods(&a.target.package, a.target.port, a.tag),
-            Cmd::Invoke { target: t, tag, method } => {
-                commands::cmd_invoke(&t.package, t.port, tag, &method)
-            }
+            Cmd::Invoke {
+                target: t,
+                tag,
+                method,
+            } => commands::cmd_invoke(&t.package, t.port, tag, &method),
             Cmd::ClassOf(a) => commands::cmd_class_of(&a.target.package, a.target.port, a.tag),
-            Cmd::Retainers { target: t, tag, limit } => {
-                commands::cmd_retainers(&t.package, t.port, tag, limit)
-            }
+            Cmd::Retainers {
+                target: t,
+                tag,
+                limit,
+            } => commands::cmd_retainers(&t.package, t.port, tag, limit),
             Cmd::ListElements(a) => {
                 commands::cmd_list_elements(&a.target.package, a.target.port, a.tag)
             }
-            Cmd::MapEntries(a) => commands::cmd_map_entries(&a.target.package, a.target.port, a.tag),
+            Cmd::MapEntries(a) => {
+                commands::cmd_map_entries(&a.target.package, a.target.port, a.tag)
+            }
             Cmd::Stateflow(a) => commands::cmd_stateflow(&a.target.package, a.target.port, a.tag),
             Cmd::JsonElement(a) => {
                 commands::cmd_json_element(&a.target.package, a.target.port, a.tag)
             }
-            Cmd::HiltTree { target: t, prefix, top, max_instances } => {
-                hilt::cmd_hilt_tree(&t.package, t.port, prefix.as_deref(), top, max_instances)
-            }
+            Cmd::HiltTree {
+                target: t,
+                prefix,
+                top,
+                max_instances,
+            } => hilt::cmd_hilt_tree(&t.package, t.port, prefix.as_deref(), top, max_instances),
             Cmd::Snapshot { cmd } => match cmd {
-                SnapshotCmd::Save { target: t, name, prefix } => {
-                    snapshot::cmd_save(&t.package, t.port, &name, prefix.as_deref())
-                }
+                SnapshotCmd::Save {
+                    target: t,
+                    name,
+                    prefix,
+                } => snapshot::cmd_save(&t.package, t.port, &name, prefix.as_deref()),
                 SnapshotCmd::List { package } => snapshot::cmd_list(package.as_deref()),
-                SnapshotCmd::Diff { package, before, after, top, by_bytes, min_delta, filter, format } => {
-                    snapshot::cmd_diff(snapshot::DiffArgs {
-                        package: &package,
-                        before: &before,
-                        after: &after,
-                        top,
-                        by_bytes,
-                        min_delta,
-                        filter: filter.as_deref(),
-                        json: format == "json",
-                    })
-                }
+                SnapshotCmd::Diff {
+                    package,
+                    before,
+                    after,
+                    top,
+                    by_bytes,
+                    min_delta,
+                    filter,
+                    format,
+                } => snapshot::cmd_diff(snapshot::DiffArgs {
+                    package: &package,
+                    before: &before,
+                    after: &after,
+                    top,
+                    by_bytes,
+                    min_delta,
+                    filter: filter.as_deref(),
+                    json: format == "json",
+                }),
             },
         }
     })();
@@ -386,7 +433,8 @@ fn pump(
                 }
             }
         }
-        let want_stop = stop.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d);
+        let want_stop =
+            stop.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d);
         if want_stop && !stop_sent {
             stop_sent = true;
             if conn.send_line("ALLOC_STOP").is_err() {
@@ -412,7 +460,8 @@ fn pump(
                     }
                     s.last_mem = Some(mem);
                     let elapsed = s.start.elapsed().as_secs_f64();
-                    s.mem_history.push((elapsed, (mem.anon_kb + mem.swap_kb) as f64 / 1024.0));
+                    s.mem_history
+                        .push((elapsed, (mem.anon_kb + mem.swap_kb) as f64 / 1024.0));
                     if let Some(heap_kb) = mem.heap_kb() {
                         s.heap_history.push((elapsed, heap_kb as f64 / 1024.0));
                     }
@@ -516,12 +565,20 @@ fn cmd_allocs(args: AllocsArgs) -> Result<()> {
         if !args.exclude.is_empty() {
             scope.push_str(&format!(" exclude={}", args.exclude.join(",")));
         }
-        let rate = if args.sample > 1 { format!(" sample=1/{}", args.sample) } else { String::new() };
+        let rate = if args.sample > 1 {
+            format!(" sample=1/{}", args.sample)
+        } else {
+            String::new()
+        };
         let until = match args.duration {
             Some(d) => format!(" for {d}s"),
             None => " (Ctrl-C to stop)".to_string(),
         };
-        eprintln!("{}Streaming allocations{scope}{rate}{until}...{}", c::CYAN, c::RESET);
+        eprintln!(
+            "{}Streaming allocations{scope}{rate}{until}...{}",
+            c::CYAN,
+            c::RESET
+        );
         eprintln!("{}{ok}{}", c::DIM, c::RESET);
     }
 
@@ -555,7 +612,14 @@ fn cmd_allocs(args: AllocsArgs) -> Result<()> {
         let stop_r = stop.clone();
         let mut conn_moved = conn;
         let handle = std::thread::spawn(move || {
-            pump(&mut conn_moved, &shared_r, &stop_r, deadline, |_, _| {}, |_| {});
+            pump(
+                &mut conn_moved,
+                &shared_r,
+                &stop_r,
+                deadline,
+                |_, _| {},
+                |_| {},
+            );
             conn_moved
         });
         let tui_res = tui::run(
@@ -615,16 +679,22 @@ fn cmd_allocs(args: AllocsArgs) -> Result<()> {
         // otherwise. (HEAPSTREAM_PLAIN=1 lands here on a tty too.)
         let mut last_draw = start;
         let mut first_frame = true;
-        pump(&mut conn, &shared, &stop, deadline, |_, _| {}, |sh| {
-            if last_draw.elapsed() < interval {
-                return;
-            }
-            let dt = last_draw.elapsed().as_secs_f64().max(1e-6);
-            last_draw = Instant::now();
-            let mut s = sh.lock().unwrap();
-            let rates = s.stats.snapshot_rates(dt);
-            let elapsed = start.elapsed().as_secs_f64().max(1e-6);
-            let mut frame = vec![
+        pump(
+            &mut conn,
+            &shared,
+            &stop,
+            deadline,
+            |_, _| {},
+            |sh| {
+                if last_draw.elapsed() < interval {
+                    return;
+                }
+                let dt = last_draw.elapsed().as_secs_f64().max(1e-6);
+                last_draw = Instant::now();
+                let mut s = sh.lock().unwrap();
+                let rates = s.stats.snapshot_rates(dt);
+                let elapsed = start.elapsed().as_secs_f64().max(1e-6);
+                let mut frame = vec![
                 format!(
                     "{}allocations — {} events, {}, {:.0} ev/s{}  {}sort={}  ▲ = ≥2× own trailing rate{}",
                     c::BOLD,
@@ -639,25 +709,31 @@ fn cmd_allocs(args: AllocsArgs) -> Result<()> {
                 render::mem_bar(s.last_mem, s.mem_baseline, 24),
                 String::new(),
             ];
-            frame.extend(render::table_lines(&s.stats.agg, args.top, live_sort, Some(&rates)));
-            drop(s);
-            let mut out = std::io::stdout().lock();
-            if is_tty {
-                // Repaint in place: home the cursor, rewrite each line erasing
-                // its tail, clear anything below. One buffered write, no
-                // full-screen clear — no flicker.
-                if first_frame {
-                    first_frame = false;
-                    ansi_live_used = true;
-                    let _ = write!(out, "\x1b[2J\x1b[?25l");
+                frame.extend(render::table_lines(
+                    &s.stats.agg,
+                    args.top,
+                    live_sort,
+                    Some(&rates),
+                ));
+                drop(s);
+                let mut out = std::io::stdout().lock();
+                if is_tty {
+                    // Repaint in place: home the cursor, rewrite each line erasing
+                    // its tail, clear anything below. One buffered write, no
+                    // full-screen clear — no flicker.
+                    if first_frame {
+                        first_frame = false;
+                        ansi_live_used = true;
+                        let _ = write!(out, "\x1b[2J\x1b[?25l");
+                    }
+                    let body: String = frame.iter().map(|l| format!("{l}\x1b[K\n")).collect();
+                    let _ = write!(out, "\x1b[H{body}\x1b[J");
+                    let _ = out.flush();
+                } else {
+                    let _ = writeln!(out, "{}\n", frame.join("\n"));
                 }
-                let body: String = frame.iter().map(|l| format!("{l}\x1b[K\n")).collect();
-                let _ = write!(out, "\x1b[H{body}\x1b[J");
-                let _ = out.flush();
-            } else {
-                let _ = writeln!(out, "{}\n", frame.join("\n"));
-            }
-        });
+            },
+        );
     } else {
         // Event mode: one line per allocation + a dim memory ticker.
         let mut last_note = start;
@@ -697,7 +773,9 @@ fn cmd_allocs(args: AllocsArgs) -> Result<()> {
 
     // ── final accounting ───────────────────────────────────────
     let elapsed = start.elapsed().as_secs_f64();
-    let s = Arc::try_unwrap(shared).ok().expect("shared still referenced");
+    let s = Arc::try_unwrap(shared)
+        .ok()
+        .expect("shared still referenced");
     let mut s = s.into_inner().unwrap();
 
     let end_line = s.end_line.clone().unwrap_or_default();
@@ -711,8 +789,10 @@ fn cmd_allocs(args: AllocsArgs) -> Result<()> {
     let seen = field("seen").unwrap_or(s.stats.total_events);
 
     if let Some(report_path) = &args.report {
-        let process_alive =
-            s.stream_died.as_ref().map(|_| adb::get_pid(&args.package).is_some());
+        let process_alive = s
+            .stream_died
+            .as_ref()
+            .map(|_| adb::get_pid(&args.package).is_some());
         let ctx = report::ReportCtx {
             package: &args.package,
             prefixes: &args.prefix,
@@ -796,13 +876,21 @@ fn cmd_allocs(args: AllocsArgs) -> Result<()> {
         "{} allocations / {} in {elapsed:.1}s ({:.0} ev/s)",
         s.stats.total_events,
         fmt_bytes(s.stats.total_bytes as i64),
-        if elapsed > 0.0 { s.stats.total_events as f64 / elapsed } else { 0.0 }
+        if elapsed > 0.0 {
+            s.stats.total_events as f64 / elapsed
+        } else {
+            0.0
+        }
     );
     if args.sample > 1 {
         summary.push_str(&format!(", sampled 1/{} of {seen} seen", args.sample));
     }
     if dropped > 0 {
-        summary.push_str(&format!(", {}{dropped} dropped{} (agent buffer full)", c::YELLOW, c::RESET));
+        summary.push_str(&format!(
+            ", {}{dropped} dropped{} (agent buffer full)",
+            c::YELLOW,
+            c::RESET
+        ));
     }
     if hidden > 0 {
         summary.push_str(&format!("; {hidden} more classes (use --top)"));
@@ -844,7 +932,11 @@ fn post_mortem(args: &AllocsArgs, s: &mut Shared, died: &str, elapsed: f64) {
     }
     if let Some((text, frac)) = mem_status(s.last_mem, s.mem_baseline) {
         let verdict = if pid_now.is_none() && frac >= 0.5 {
-            format!("  {}← high anonymous footprint; OOM kill is the likely cause{}", c::RED, c::RESET)
+            format!(
+                "  {}← high anonymous footprint; OOM kill is the likely cause{}",
+                c::RED,
+                c::RESET
+            )
         } else {
             String::new()
         };
@@ -859,10 +951,18 @@ fn post_mortem(args: &AllocsArgs, s: &mut Shared, died: &str, elapsed: f64) {
         println!("{line}");
     }
     if !s.stats.sites.is_empty() {
-        println!("\n{}Top allocation sites before death:{}", c::BOLD, c::RESET);
+        println!(
+            "\n{}Top allocation sites before death:{}",
+            c::BOLD,
+            c::RESET
+        );
         render::print_sites(&s.stats.sites, args.top.min(10));
     }
-    let sampled = if args.sample > 1 { format!(", sampled 1/{}", args.sample) } else { String::new() };
+    let sampled = if args.sample > 1 {
+        format!(", sampled 1/{}", args.sample)
+    } else {
+        String::new()
+    };
     println!(
         "\n{}{} allocations / {} recorded in {elapsed:.1}s before the stream died{sampled}{}",
         c::DIM,

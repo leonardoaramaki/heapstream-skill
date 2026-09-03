@@ -15,33 +15,37 @@ concurrency:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Python: syntax + lint across the versions declared in package.json
-  # (engines.python >=3.8). Driver and core/ both get checked.
+  # Rust: the CLI (cli/) builds and its unit tests pass; the agent's
+  # host-runnable unit tests (protocol parsing, symbol lookup, formatting)
+  # pass too. Cross-compilation of the agent is the `native` job.
   # ---------------------------------------------------------------------------
-  python:
-    name: python (${{ matrix.python-version }})
+  rust:
+    name: rust (cli + agent unit tests)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ['3.8', '3.11', '3.12']
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: ${{ matrix.python-version }}
+          components: rustfmt
 
-      - name: Compile-check all Python sources
-        run: python -m compileall -q heapstream.py core
+      - name: cli — fmt, build, test
+        working-directory: cli
+        run: |
+          cargo fmt --check
+          cargo build --locked
+          cargo test --locked
 
-      - name: Install ruff
-        run: pip install ruff==0.6.9
+      - name: agent — host unit tests
+        working-directory: jvmti
+        run: cargo test --locked
 
-      # Conservative ruleset: real syntax/undefined-name errors only.
-      # Tighten later by adding a ruff config in the repo.
-      - name: ruff (errors only)
-        run: ruff check --select=E9,F63,F7,F82 heapstream.py core
+      - name: bridge.dex matches its Java source
+        run: |
+          cp jvmti/native/bridge.dex /tmp/bridge.committed.dex
+          jvmti/native/gen_bridge.sh
+          cmp /tmp/bridge.committed.dex jvmti/native/bridge.dex \
+            || { echo "jvmti/native/bridge.dex is stale: run jvmti/native/gen_bridge.sh and commit"; exit 1; }
 
   # ---------------------------------------------------------------------------
   # Skill manifest sanity: package.json parses, SKILL.md has valid frontmatter,
@@ -108,18 +112,28 @@ jobs:
           - abi: x86_64
             triple: x86_64-linux-android
     steps:
+      # LSPlant and Dobby are submodules; LSPlant's own test-only nested
+      # submodules are private, so build.sh initialises just DexBuilder.
       - uses: actions/checkout@v4
+        with:
+          submodules: true
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.triple }}
 
+      # LSPlant is C++23 with C++20 modules: needs the NDK r29 clang (the
+      # version LSPlant pins), CMake >= 3.28 (ubuntu-24.04 ships 3.28) and
+      # the Ninja generator.
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
       - name: Install Android NDK
         id: ndk
         uses: nttld/setup-ndk@v1
         with:
-          ndk-version: r26d
+          ndk-version: r29
           add-to-path: false
 
       - name: Build libheapstream.so for ${{ matrix.abi }}
@@ -150,7 +164,7 @@ jobs:
   # ---------------------------------------------------------------------------
   publish-dry-run:
     name: npm pack (dry-run)
-    needs: [python, manifest]
+    needs: [rust, manifest]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -214,7 +228,7 @@ jobs:
           {
             echo "heapstream prebuilt JVMTI agents — $tag"
             echo "Built from: $GITHUB_SHA"
-            echo "Toolchain:  Rust stable (cargo --release, stripped) + NDK r26d clang linker"
+            echo "Toolchain:  Rust stable (cargo --release, stripped) + NDK r29 (clang, CMake/Ninja for LSPlant, DexBuilder, Dobby)"
             echo "Platform:   android-26"
             echo
             echo "Layout:"

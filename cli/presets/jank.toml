@@ -1,0 +1,10 @@
+name = "jank"
+description = "Frame timing: Choreographer.doFrame per-frame duration, dropped-frame buckets, stacks on slow frames"
+report = "timeline"
+
+[[target]]
+class = "android.view.Choreographer"
+method = "doFrame"
+label = "frame (doFrame)"
+slow_ms = 16
+stack = 12

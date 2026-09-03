@@ -1,0 +1,51 @@
+name = "startup"
+description = "Startup timeline: Application/ContentProvider onCreate, Activity onCreate/onStart/onResume, first frame after each resume"
+report = "timeline"
+
+[[target]]
+class = "android.app.Application"
+method = "onCreate"
+label = "Application.onCreate"
+slow_ms = 50
+stack = 8
+show_args = [{ index = 0, as = "class", name = "application" }]
+
+[[target]]
+class = "android.content.ContentProvider"
+method = "onCreate"
+label = "ContentProvider.onCreate"
+slow_ms = 20
+stack = 8
+optional = true
+show_args = [{ index = 0, as = "class", name = "provider" }]
+
+[[target]]
+class = "android.app.Activity"
+method = "onCreate"
+label = "Activity.onCreate"
+slow_ms = 50
+stack = 8
+show_args = [{ index = 0, as = "class", name = "activity" }]
+
+[[target]]
+class = "android.app.Activity"
+method = "onStart"
+label = "Activity.onStart"
+slow_ms = 20
+stack = 8
+show_args = [{ index = 0, as = "class", name = "activity" }]
+
+[[target]]
+class = "android.app.Activity"
+method = "onResume"
+label = "Activity.onResume"
+slow_ms = 20
+stack = 8
+show_args = [{ index = 0, as = "class", name = "activity" }]
+
+[[target]]
+class = "android.view.Choreographer"
+method = "doFrame"
+label = "frame (doFrame)"
+slow_ms = 16
+stack = 12

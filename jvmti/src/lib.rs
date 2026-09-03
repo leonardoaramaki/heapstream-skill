@@ -21,6 +21,8 @@
 //!                                  sends ALLOC_STOP; then END.
 //!                                  filter = comma-separated FQCN prefixes,
 //!                                  "-" prefix marks an exclusion.
+//!   PROBE_ADD / PROBE_STREAM / PROBE_STOP / PROBE_LIST / PROBE_CLEAR /
+//!   PROBE_DEOPT                 -> LSPlant-backed method probes; see probe.rs
 //!   QUIT                        -> BYE
 //!
 //! Multi-line responses are terminated by a line containing just "END".
@@ -28,7 +30,10 @@
 
 mod alloc;
 mod commands;
+mod elf_sym;
 mod jvmti;
+mod probe;
+mod pump;
 
 use jni_sys::{jint, JNIEnv, JavaVM, JNI_ERR, JNI_OK, JNI_VERSION_1_6};
 use std::ffi::CString;
@@ -84,9 +89,17 @@ pub unsafe fn get_jni_env() -> *mut JNIEnv {
 const ANDROID_LOG_INFO: c_int = 4;
 const ANDROID_LOG_ERROR: c_int = 6;
 
+#[cfg(target_os = "android")]
 #[link(name = "log")]
 extern "C" {
     fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+}
+
+/// Host builds (unit tests) have no liblog: print to stderr instead.
+#[cfg(not(target_os = "android"))]
+unsafe fn __android_log_write(prio: c_int, _tag: *const c_char, text: *const c_char) -> c_int {
+    eprintln!("[heapstream:{}] {}", prio, std::ffi::CStr::from_ptr(text).to_string_lossy());
+    0
 }
 
 fn log_at(prio: c_int, msg: &str) {
@@ -202,6 +215,15 @@ unsafe fn handle_command(fd: c_int, cmd_line: &str) {
         "ALLOC_STOP" => {
             send_line(fd, "END 0 dropped=0 seen=0");
         }
+        "PROBE_ADD" => probe::cmd_probe_add(jvmti, jni, fd, args),
+        "PROBE_STREAM" => probe::cmd_probe_stream(jvmti, jni, fd),
+        // A stray PROBE_STOP outside a stream: ack so the client stays in sync.
+        "PROBE_STOP" => {
+            send_line(fd, "END 0 dropped=0 errors=0");
+        }
+        "PROBE_LIST" => probe::cmd_probe_list(fd),
+        "PROBE_CLEAR" => probe::cmd_probe_clear(jvmti, jni, fd),
+        "PROBE_DEOPT" => probe::cmd_probe_deopt(jvmti, jni, fd, args),
         _ => {
             send_line(fd, "ERR unknown command");
         }
@@ -272,6 +294,9 @@ unsafe extern "C" fn socket_listener(_jvmti: JvmtiEnvPtr, _jni: *mut JNIEnv, _ar
         }
 
         libc::close(client_fd);
+        // Probes never outlive their client: the app must run unmodified
+        // the moment the CLI goes away.
+        probe::on_client_gone(jvmti(), get_jni_env());
         logi("Client disconnected");
     }
 }

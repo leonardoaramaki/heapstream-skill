@@ -5,7 +5,9 @@
 //! a mapped .so in place makes the host app SIGSEGV on torn code pages) and
 //! `cmd activity attach-agent`.
 
-use crate::adb::{adb, adb_timeout, adb_unchecked, get_device_abi, get_pid, is_debuggable, is_rooted};
+use crate::adb::{
+    adb, adb_timeout, adb_unchecked, get_device_abi, get_pid, is_debuggable, is_rooted,
+};
 use anyhow::{bail, Context, Result};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -57,7 +59,11 @@ pub fn repo_root() -> Option<PathBuf> {
 }
 
 fn find_agent_so(root: &Path, abi: &str) -> Option<PathBuf> {
-    let p = root.join("jvmti").join("build").join(abi).join(AGENT_SO_NAME);
+    let p = root
+        .join("jvmti")
+        .join("build")
+        .join(abi)
+        .join(AGENT_SO_NAME);
     p.exists().then_some(p)
 }
 
@@ -83,11 +89,16 @@ fn download_agent(root: &Path, abi: &str) -> Option<PathBuf> {
         return None;
     }
     let url = prebuilt_release_url(root)?;
-    let target = root.join("jvmti").join("build").join(abi).join(AGENT_SO_NAME);
+    let target = root
+        .join("jvmti")
+        .join("build")
+        .join(abi)
+        .join(AGENT_SO_NAME);
     std::fs::create_dir_all(target.parent()?).ok()?;
 
     eprintln!("Fetching prebuilt agent for {abi}...\n  {url}");
-    let tmp = std::env::temp_dir().join(format!("heapstream-prebuilt-{}.tar.gz", std::process::id()));
+    let tmp =
+        std::env::temp_dir().join(format!("heapstream-prebuilt-{}.tar.gz", std::process::id()));
     let curl = std::process::Command::new("curl")
         .args(["-fsSL", "--max-time", "60", "-o"])
         .arg(&tmp)
@@ -101,7 +112,11 @@ fn download_agent(root: &Path, abi: &str) -> Option<PathBuf> {
     }
 
     let want_suffix = format!("/{abi}/{AGENT_SO_NAME}");
-    let list = std::process::Command::new("tar").args(["-tzf"]).arg(&tmp).output().ok()?;
+    let list = std::process::Command::new("tar")
+        .args(["-tzf"])
+        .arg(&tmp)
+        .output()
+        .ok()?;
     let member = String::from_utf8_lossy(&list.stdout)
         .lines()
         .find(|l| l.ends_with(&want_suffix))
@@ -164,7 +179,12 @@ pub struct AgentConnection {
 
 impl AgentConnection {
     pub fn new(package: &str, port: u16) -> Self {
-        Self { package: package.into(), port, stream: None, rbuf: Vec::new() }
+        Self {
+            package: package.into(),
+            port,
+            stream: None,
+            rbuf: Vec::new(),
+        }
     }
 
     fn device_agent_path(&self) -> String {
@@ -208,8 +228,15 @@ impl AgentConnection {
                  JVMTI attach requires a debuggable app or rooted device."
             );
         }
-        eprintln!("Forwarding tcp:{} -> localabstract:{}", self.port, SOCKET_NAME);
-        adb(&["forward", &format!("tcp:{}", self.port), &format!("localabstract:{SOCKET_NAME}")])?;
+        eprintln!(
+            "Forwarding tcp:{} -> localabstract:{}",
+            self.port, SOCKET_NAME
+        );
+        adb(&[
+            "forward",
+            &format!("tcp:{}", self.port),
+            &format!("localabstract:{SOCKET_NAME}"),
+        ])?;
 
         if self.connect_once(Duration::from_millis(200)).is_ok() && self.ping() {
             eprintln!("Agent already attached (pid {pid})");
@@ -221,7 +248,14 @@ impl AgentConnection {
         let device_path = self.ensure_agent_pushed()?;
         eprintln!("Attaching agent to {} (pid {pid})...", self.package);
         adb_timeout(
-            &["shell", "cmd", "activity", "attach-agent", &pid.to_string(), &device_path],
+            &[
+                "shell",
+                "cmd",
+                "activity",
+                "attach-agent",
+                &pid.to_string(),
+                &device_path,
+            ],
             Duration::from_secs(10),
         )
         .context("attach-agent failed (is the app debuggable? device API 26+?)")?;
@@ -251,7 +285,11 @@ impl AgentConnection {
                 }
             }
         }
-        bail!("cannot connect to agent on port {}: {}", self.port, last.unwrap())
+        bail!(
+            "cannot connect to agent on port {}: {}",
+            self.port,
+            last.unwrap()
+        )
     }
 
     pub fn disconnect(&mut self) {
@@ -285,10 +323,9 @@ impl AgentConnection {
                 return Ok(text);
             }
             let mut chunk = [0u8; 65536];
-            let s = self
-                .stream
-                .as_mut()
-                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotConnected, "not connected"))?;
+            let s = self.stream.as_mut().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotConnected, "not connected")
+            })?;
             let n = s.read(&mut chunk)?;
             if n == 0 {
                 return Err(std::io::Error::new(
@@ -340,7 +377,12 @@ pub fn parse_alloc_line(line: &str) -> Option<AllocEvent> {
         Some(s) if !s.is_empty() => s.split(';').map(str::to_string).collect(),
         _ => Vec::new(),
     };
-    Some(AllocEvent { size, fqcn, thread, stack })
+    Some(AllocEvent {
+        size,
+        fqcn,
+        thread,
+        stack,
+    })
 }
 
 /// One agent MEM report. anon+swap is the OOM-relevant process footprint;
@@ -519,7 +561,12 @@ impl AgentConnection {
                 let typ = it.next()?.to_string();
                 let value = it.next()?.to_string();
                 let ref_tag = parse_ref_tag(&value);
-                Some(FieldInfo { name, typ, value, ref_tag })
+                Some(FieldInfo {
+                    name,
+                    typ,
+                    value,
+                    ref_tag,
+                })
             })
             .collect()
     }

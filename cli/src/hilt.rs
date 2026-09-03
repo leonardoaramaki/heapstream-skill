@@ -65,7 +65,9 @@ fn find_components(
             continue;
         }
         let tail = fqcn.rsplit('$').next().unwrap_or("");
-        let Some(scope) = tail.strip_suffix("Impl") else { continue };
+        let Some(scope) = tail.strip_suffix("Impl") else {
+            continue;
+        };
         if let Some(key) = HILT_SCOPES.iter().find(|s| **s == scope) {
             out.get_mut(key).unwrap().push(fqcn);
         }
@@ -96,7 +98,12 @@ fn read_provider(conn: &mut AgentConnection, field_name: &str, ptag: u64) -> Pro
 
     if RESOLVABLE_WRAPPERS.contains(&wrapper_class.as_str()) {
         let fields = conn.fields(ptag).unwrap_or_default();
-        let get = |name: &str| fields.iter().find(|f| f.name == name).and_then(|f| f.ref_tag);
+        let get = |name: &str| {
+            fields
+                .iter()
+                .find(|f| f.name == name)
+                .and_then(|f| f.ref_tag)
+        };
 
         if let Some(inst_tag) = get("instance") {
             if let Ok(inst_class) = conn.class_of(inst_tag) {
@@ -176,12 +183,16 @@ fn find_scope_owner(conn: &mut AgentConnection, component_tag: u64) -> Option<(u
     for _ in 0..MAX_HOPS {
         let mut next = Vec::new();
         for tag in &frontier {
-            let Ok((rows, _)) = conn.retainers(*tag, RETAINER_LIMIT) else { continue };
+            let Ok((rows, _)) = conn.retainers(*tag, RETAINER_LIMIT) else {
+                continue;
+            };
             for r in rows {
                 if r.is_root() || r.referrer_tag == 0 || !seen.insert(r.referrer_tag) {
                     continue;
                 }
-                let Ok(cls) = conn.class_of(r.referrer_tag) else { continue };
+                let Ok(cls) = conn.class_of(r.referrer_tag) else {
+                    continue;
+                };
                 let transit = cls.contains("_HiltComponents_")
                     || cls.starts_with("dagger.internal.")
                     || cls.starts_with("dagger.hilt.")
@@ -214,9 +225,20 @@ pub fn cmd_hilt_tree(
     with_conn(package, port, move |conn| {
         let by_scope = find_components(conn, prefix.as_deref())?;
         if by_scope.values().all(Vec::is_empty) {
-            let scoped = prefix.as_deref().map(|p| format!(" under prefix {p}")).unwrap_or_default();
-            println!("{}No Hilt component-impl classes found{scoped}.{}", c::YELLOW, c::RESET);
-            println!("{}Tip: pass --prefix <your.app.package> to bound the class scan.{}", c::DIM, c::RESET);
+            let scoped = prefix
+                .as_deref()
+                .map(|p| format!(" under prefix {p}"))
+                .unwrap_or_default();
+            println!(
+                "{}No Hilt component-impl classes found{scoped}.{}",
+                c::YELLOW,
+                c::RESET
+            );
+            println!(
+                "{}Tip: pass --prefix <your.app.package> to bound the class scan.{}",
+                c::DIM,
+                c::RESET
+            );
             return Ok(());
         }
 
@@ -224,11 +246,20 @@ pub fn cmd_hilt_tree(
             for fqcn in &by_scope[scope] {
                 let (instances, total, _) = conn.instances(fqcn, max_instances)?;
                 if total == 0 {
-                    println!("\n{}[ {scope}: 0 live instances ]  ({}){}", c::DIM, short(fqcn), c::RESET);
+                    println!(
+                        "\n{}[ {scope}: 0 live instances ]  ({}){}",
+                        c::DIM,
+                        short(fqcn),
+                        c::RESET
+                    );
                     continue;
                 }
                 for (idx, (tag, _size)) in instances.iter().enumerate() {
-                    let suffix = if total > 1 { format!(" #{}/{}", idx + 1, total) } else { String::new() };
+                    let suffix = if total > 1 {
+                        format!(" #{}/{}", idx + 1, total)
+                    } else {
+                        String::new()
+                    };
                     println!("\n{}{}{}", c::BOLD, "=".repeat(78), c::RESET);
                     println!("{}  {scope}{suffix} — tag {tag}{}", c::BOLD, c::RESET);
                     println!("{}{}{}", c::BOLD, "=".repeat(78), c::RESET);
@@ -273,9 +304,12 @@ pub fn cmd_hilt_tree(
                     }
 
                     let mut wrapper_counts: HashMap<String, usize> = HashMap::new();
-                    let (mut resolved, mut unresolved, mut raw) = (Vec::new(), Vec::new(), Vec::new());
+                    let (mut resolved, mut unresolved, mut raw) =
+                        (Vec::new(), Vec::new(), Vec::new());
                     for b in bindings {
-                        *wrapper_counts.entry(shortest(&b.wrapper_class).to_string()).or_default() += 1;
+                        *wrapper_counts
+                            .entry(shortest(&b.wrapper_class).to_string())
+                            .or_default() += 1;
                         match b.state {
                             "resolved" => resolved.push(b),
                             "unresolved" => unresolved.push(b),
@@ -283,7 +317,11 @@ pub fn cmd_hilt_tree(
                         }
                     }
                     let total_bindings = resolved.len() + unresolved.len() + raw.len();
-                    println!("\n  {}Bindings: {total_bindings} total{}", c::BOLD, c::RESET);
+                    println!(
+                        "\n  {}Bindings: {total_bindings} total{}",
+                        c::BOLD,
+                        c::RESET
+                    );
                     println!("  Wrapper distribution:");
                     let mut counts: Vec<_> = wrapper_counts.into_iter().collect();
                     counts.sort_by(|a, b| b.1.cmp(&a.1));
@@ -291,19 +329,22 @@ pub fn cmd_hilt_tree(
                         println!("    {v:>4}  {k}");
                     }
 
-                    let print_group = |title: String, mut rows: Vec<ProviderInfo>, render: &dyn Fn(&ProviderInfo) -> String| {
-                        if rows.is_empty() {
-                            return;
-                        }
-                        println!("\n  {title}: {}", rows.len());
-                        rows.sort_by(|a, b| a.field_name.cmp(&b.field_name));
-                        for b in rows.iter().take(top) {
-                            println!("{}", render(b));
-                        }
-                        if rows.len() > top {
-                            println!("    {}… +{} more{}", c::DIM, rows.len() - top, c::RESET);
-                        }
-                    };
+                    let print_group =
+                        |title: String,
+                         mut rows: Vec<ProviderInfo>,
+                         render: &dyn Fn(&ProviderInfo) -> String| {
+                            if rows.is_empty() {
+                                return;
+                            }
+                            println!("\n  {title}: {}", rows.len());
+                            rows.sort_by(|a, b| a.field_name.cmp(&b.field_name));
+                            for b in rows.iter().take(top) {
+                                println!("{}", render(b));
+                            }
+                            if rows.len() > top {
+                                println!("    {}… +{} more{}", c::DIM, rows.len() - top, c::RESET);
+                            }
+                        };
 
                     print_group(
                         format!("{}Resolved{} (instance built)", c::GREEN, c::RESET),
@@ -318,10 +359,17 @@ pub fn cmd_hilt_tree(
                         },
                     );
                     print_group(
-                        format!("{}Unresolved{} (wrapped, get() not called)", c::YELLOW, c::RESET),
+                        format!(
+                            "{}Unresolved{} (wrapped, get() not called)",
+                            c::YELLOW,
+                            c::RESET
+                        ),
                         unresolved,
                         &|b| {
-                            let id = b.switch_id.map(|i| i.to_string()).unwrap_or_else(|| "?".into());
+                            let id = b
+                                .switch_id
+                                .map(|i| i.to_string())
+                                .unwrap_or_else(|| "?".into());
                             format!(
                                 "    [{:<11}] {:<48} {}(switch id={id}){}",
                                 short(&b.wrapper_class),
@@ -332,14 +380,22 @@ pub fn cmd_hilt_tree(
                         },
                     );
                     print_group(
-                        format!("{}Raw{} (no DoubleCheck/SingleCheck wrap)", c::CYAN, c::RESET),
+                        format!(
+                            "{}Raw{} (no DoubleCheck/SingleCheck wrap)",
+                            c::CYAN,
+                            c::RESET
+                        ),
                         raw,
                         &|b| {
                             let id = b
                                 .switch_id
                                 .map(|i| format!(" {}(switch id={i}){}", c::DIM, c::RESET))
                                 .unwrap_or_default();
-                            format!("    [{:<18}] {:<48}{id}", shortest(&b.wrapper_class), b.field_name)
+                            format!(
+                                "    [{:<18}] {:<48}{id}",
+                                shortest(&b.wrapper_class),
+                                b.field_name
+                            )
                         },
                     );
                 }

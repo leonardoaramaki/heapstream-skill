@@ -1,0 +1,38 @@
+name = "db"
+description = "Database and preferences work: Room/SQLite queries with their SQL, SharedPreferences commit/apply"
+report = "histogram"
+
+[[target]]
+class = "androidx.room.RoomDatabase"
+method = "query"
+label = "Room query"
+slow_ms = 8
+fingerprint = true
+stack = 8
+optional = true
+show_args = [{ index = 1, as = "string", name = "sql" }]
+
+[[target]]
+class = "android.database.sqlite.SQLiteDatabase"
+method = "rawQueryWithFactory"
+label = "SQLite raw query"
+slow_ms = 8
+fingerprint = true
+stack = 8
+show_args = [{ index = 2, as = "string", name = "sql" }]
+
+[[target]]
+class = "android.app.SharedPreferencesImpl$EditorImpl"
+method = "commit"
+label = "SharedPreferences.commit"
+slow_ms = 4
+stack = 8
+optional = true
+
+[[target]]
+class = "android.app.SharedPreferencesImpl$EditorImpl"
+method = "apply"
+label = "SharedPreferences.apply"
+slow_ms = 4
+stack = 8
+optional = true

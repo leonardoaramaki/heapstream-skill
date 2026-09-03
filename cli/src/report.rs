@@ -22,7 +22,7 @@ pub struct ReportCtx<'a> {
 }
 
 /// Average-downsample a series to at most `max` points.
-fn downsample(points: &[(f64, f64)], max: usize) -> Vec<(f64, f64)> {
+pub(crate) fn downsample(points: &[(f64, f64)], max: usize) -> Vec<(f64, f64)> {
     if points.len() <= max {
         return points.to_vec();
     }
@@ -31,13 +31,18 @@ fn downsample(points: &[(f64, f64)], max: usize) -> Vec<(f64, f64)> {
         .chunks(chunk)
         .map(|c| {
             let n = c.len() as f64;
-            (c.iter().map(|p| p.0).sum::<f64>() / n, c.iter().map(|p| p.1).sum::<f64>() / n)
+            (
+                c.iter().map(|p| p.0).sum::<f64>() / n,
+                c.iter().map(|p| p.1).sum::<f64>() / n,
+            )
         })
         .collect()
 }
 
-fn fmt_axis(vals: impl Iterator<Item = f64>) -> String {
-    vals.map(|v| format!("{v:.1}")).collect::<Vec<_>>().join(", ")
+pub(crate) fn fmt_axis(vals: impl Iterator<Item = f64>) -> String {
+    vals.map(|v| format!("{v:.1}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Approximate percentile of the log2-bucketed size histogram, interpolating
@@ -75,11 +80,15 @@ fn rate_percentile(sorted: &[u64], q: f64) -> u64 {
 /// Trim an FQCN to its interesting tail for chart labels.
 fn short_label(fqcn: &str, max: usize) -> String {
     let tail = fqcn.rsplit('.').next().unwrap_or(fqcn);
-    let tail = if tail.len() > max { &tail[tail.len() - max..] } else { tail };
+    let tail = if tail.len() > max {
+        &tail[tail.len() - max..]
+    } else {
+        tail
+    };
     tail.replace('"', "'")
 }
 
-fn timestamp() -> String {
+pub(crate) fn timestamp() -> String {
     std::process::Command::new("date")
         .args(["+%Y%m%d-%H%M%S"])
         .output()
@@ -112,7 +121,11 @@ pub fn write(path: Option<&str>, ctx: &ReportCtx, s: &Shared) -> Result<PathBuf>
         "| Events | {} recorded ({} seen{}) — {:.0} ev/s |",
         stats.total_events,
         ctx.seen,
-        if ctx.sample > 1 { format!(", sampled 1/{}", ctx.sample) } else { String::new() },
+        if ctx.sample > 1 {
+            format!(", sampled 1/{}", ctx.sample)
+        } else {
+            String::new()
+        },
         stats.total_events as f64 / ctx.duration_s.max(1e-6),
     );
     let _ = writeln!(md, "| Bytes | {} |", fmt_bytes(stats.total_bytes as i64));
@@ -148,7 +161,10 @@ pub fn write(path: Option<&str>, ctx: &ReportCtx, s: &Shared) -> Result<PathBuf>
             Some(true) => "the app process survived; the agent connection dropped",
             None => "",
         };
-        let _ = writeln!(md, "\n> ⚠️ **Stream ended unexpectedly** ({died}). {verdict}");
+        let _ = writeln!(
+            md,
+            "\n> ⚠️ **Stream ended unexpectedly** ({died}). {verdict}"
+        );
     }
 
     // ── memory over time ──────────────────────────────────────
@@ -156,7 +172,10 @@ pub fn write(path: Option<&str>, ctx: &ReportCtx, s: &Shared) -> Result<PathBuf>
         let anon = downsample(&s.mem_history, 48);
         let heap = downsample(&s.heap_history, 48);
         let java = downsample(&s.java_history, 48);
-        let limit_mib = s.last_mem.and_then(|m| m.java_limit_kb).map(|kb| kb as f64 / 1024.0);
+        let limit_mib = s
+            .last_mem
+            .and_then(|m| m.java_limit_kb)
+            .map(|kb| kb as f64 / 1024.0);
         let y_max = anon
             .iter()
             .chain(heap.iter())
@@ -188,13 +207,21 @@ pub fn write(path: Option<&str>, ctx: &ReportCtx, s: &Shared) -> Result<PathBuf>
             .enumerate()
             .map(|(i, name)| format!("{}. {name}", i + 1))
             .collect();
-        let _ = writeln!(md, "\n*Series (top to bottom of the chart legend-less order):* {}", numbered.join("  "));
+        let _ = writeln!(
+            md,
+            "\n*Series (top to bottom of the chart legend-less order):* {}",
+            numbered.join("  ")
+        );
     }
 
     // ── allocation rate over time ─────────────────────────────
     if s.rate_secs.len() >= 2 {
-        let pts: Vec<(f64, f64)> =
-            s.rate_secs.iter().enumerate().map(|(i, &n)| (i as f64, n as f64)).collect();
+        let pts: Vec<(f64, f64)> = s
+            .rate_secs
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| (i as f64, n as f64))
+            .collect();
         let pts = downsample(&pts, 48);
         let y_max = pts.iter().map(|p| p.1).fold(1.0, f64::max) * 1.1;
         let _ = writeln!(md, "\n## Allocation rate over time\n");
@@ -210,7 +237,11 @@ pub fn write(path: Option<&str>, ctx: &ReportCtx, s: &Shared) -> Result<PathBuf>
     let _ = writeln!(md, "\n## Percentiles\n");
     let _ = writeln!(md, "| Metric | p50 | p90 | p99 | peak/mean |");
     let _ = writeln!(md, "|---|---|---|---|---|");
-    let mean = if stats.total_events > 0 { stats.total_bytes / stats.total_events } else { 0 };
+    let mean = if stats.total_events > 0 {
+        stats.total_bytes / stats.total_events
+    } else {
+        0
+    };
     let _ = writeln!(
         md,
         "| Allocation size | {} | {} | {} | mean {} |",
@@ -275,7 +306,9 @@ pub fn write(path: Option<&str>, ctx: &ReportCtx, s: &Shared) -> Result<PathBuf>
         .collect();
     // "Largest growing" = biggest count delta over the sampled window.
     growers.sort_by_key(|(_, series)| {
-        std::cmp::Reverse(series.last().map(|p| p.1).unwrap_or(0) - series.first().map(|p| p.1).unwrap_or(0))
+        std::cmp::Reverse(
+            series.last().map(|p| p.1).unwrap_or(0) - series.first().map(|p| p.1).unwrap_or(0),
+        )
     });
     if !growers.is_empty() {
         let _ = writeln!(md, "\n## Largest growing classes\n");
@@ -286,8 +319,7 @@ pub fn write(path: Option<&str>, ctx: &ReportCtx, s: &Shared) -> Result<PathBuf>
              moment a flow started allocating.\n"
         );
         for (fqcn, series) in growers.iter().take(5) {
-            let pts: Vec<(f64, f64)> =
-                series.iter().map(|&(t, c)| (t, c as f64)).collect();
+            let pts: Vec<(f64, f64)> = series.iter().map(|&(t, c)| (t, c as f64)).collect();
             let pts = downsample(&pts, 40);
             let y_max = pts.iter().map(|p| p.1).fold(1.0, f64::max) * 1.1;
             let _ = writeln!(md, "```mermaid\nxychart-beta");
@@ -297,7 +329,10 @@ pub fn write(path: Option<&str>, ctx: &ReportCtx, s: &Shared) -> Result<PathBuf>
             let _ = writeln!(md, "    line [{}]", fmt_axis(pts.iter().map(|p| p.1)));
             let _ = writeln!(md, "```");
             let delta = series.last().unwrap().1 - series.first().unwrap().1;
-            let _ = writeln!(md, "*`{fqcn}` — +{delta} instances over the sampled window.*\n");
+            let _ = writeln!(
+                md,
+                "*`{fqcn}` — +{delta} instances over the sampled window.*\n"
+            );
         }
     }
 
@@ -307,9 +342,17 @@ pub fn write(path: Option<&str>, ctx: &ReportCtx, s: &Shared) -> Result<PathBuf>
         threads.sort_by(|a, b| b.1.cmp(a.1));
         let _ = writeln!(md, "\n## Allocating threads\n");
         let _ = writeln!(md, "```mermaid\npie showData");
-        let _ = writeln!(md, "    title Events by thread (top {})", threads.len().min(8));
+        let _ = writeln!(
+            md,
+            "    title Events by thread (top {})",
+            threads.len().min(8)
+        );
         for (name, count) in threads.iter().take(8) {
-            let label = if name.is_empty() { "(unnamed)" } else { name.as_str() };
+            let label = if name.is_empty() {
+                "(unnamed)"
+            } else {
+                name.as_str()
+            };
             let _ = writeln!(md, "    \"{}\" : {}", label.replace('"', "'"), count);
         }
         let _ = writeln!(md, "```");
