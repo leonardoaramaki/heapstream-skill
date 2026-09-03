@@ -303,13 +303,20 @@ pub fn cmd_probe(args: ProbeArgs) -> Result<()> {
                 sig,
             });
         }
+        // A preset whose library isn't in this app is a warning as long as
+        // something else resolved; only an empty run is an error.
         for p in &presets_loaded {
             if per_preset.get(&p.name).copied().unwrap_or(0) == 0 {
-                bail!(
-                    "no targets from preset {} resolved in this app (is the library present?)",
-                    p.name
+                eprintln!(
+                    "{}warning: no targets from preset {} resolved in this app (is the library present?){}",
+                    c::YELLOW,
+                    p.name,
+                    c::RESET
                 );
             }
+        }
+        if per_preset.values().sum::<usize>() == 0 && args.target.is_empty() {
+            bail!("no probe targets resolved in this app");
         }
         for caller in &args.deopt_caller {
             let Some((class, method)) = caller.rsplit_once('.') else {

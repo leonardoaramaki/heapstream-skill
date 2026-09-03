@@ -14,7 +14,7 @@ show_args = [{ index = 0, as = "string", name = "call" }]
 
 [[target]]
 class = "okhttp3.internal.connection.RealCall"
-method = "getResponseWithInterceptorChain"
+method = "getResponseWithInterceptorChain$okhttp"
 label = "OkHttp interceptor chain"
 slow_ms = 200
 fingerprint = true

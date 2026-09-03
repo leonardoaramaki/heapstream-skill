@@ -210,6 +210,28 @@ pub fn sig_params(sig: &str) -> Vec<String> {
     out
 }
 
+/// Number of parameters in a JNI method signature such as `(ILjava/lang/String;[J)V`.
+pub fn jni_param_count(sig: &str) -> usize {
+    let Some(inner) = sig.strip_prefix('(').and_then(|r| r.split(')').next()) else {
+        return 0;
+    };
+    let b = inner.as_bytes();
+    let (mut i, mut n) = (0, 0);
+    while i < b.len() {
+        while i < b.len() && b[i] == b'[' {
+            i += 1;
+        }
+        if i < b.len() && b[i] == b'L' {
+            while i < b.len() && b[i] != b';' {
+                i += 1;
+            }
+        }
+        i += 1;
+        n += 1;
+    }
+    n
+}
+
 pub fn compose_info(sig: &str, is_static: bool) -> Option<ComposeInfo> {
     let params = sig_params(sig);
     let composer = params
@@ -759,7 +781,11 @@ pub fn summarize(
                         evidence: ev,
                     });
                 }
-                if let Some(r) = redundant {
+                // Fingerprints of a zero-parameter method (or one whose only
+                // argument is the receiver) are constant by construction, so
+                // redundancy is only meaningful with at least one parameter.
+                let has_params = meta.map_or(true, |m| jni_param_count(&m.sig) >= 1);
+                if let Some(r) = redundant.filter(|_| has_params) {
                     if t.count >= 20 && (t.distinct_fps() as f64) <= 0.2 * t.count as f64 {
                         let mut ev = format!(
                             "{:.0}% of {} calls repeated an earlier input ({} distinct)",
@@ -878,6 +904,17 @@ pub fn frame_buckets(agg: &TargetAgg) -> (usize, usize, usize) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn counts_jni_params() {
+        assert_eq!(jni_param_count("()V"), 0);
+        assert_eq!(jni_param_count("(I)V"), 1);
+        assert_eq!(
+            jni_param_count("(ILjava/lang/String;[J[[Lfoo/Bar;Z)Ljava/lang/Object;"),
+            5
+        );
+        assert_eq!(jni_param_count("bogus"), 0);
+    }
+
     fn meta(id: u64, label: &str, slow_us: u64) -> TargetMeta {
         TargetMeta {
             id,
@@ -885,7 +922,7 @@ mod tests {
             class: "a.B".into(),
             method: "m".into(),
             is_static: false,
-            sig: "()V".into(),
+            sig: "(Ljava/lang/String;)V".into(),
             slow_us,
             preset: None,
             arg_names: HashMap::new(),

@@ -1226,12 +1226,14 @@ pub unsafe fn cmd_probe_add(jvmti: Jvmti, env: *mut JNIEnv, fd: c_int, args: &st
     };
     let klass = resolve_class(jvmti, env, &spec.class);
     if klass.is_null() {
+        loge(&format!("PROBE_ADD {}: class not found", spec.class));
         send_line(fd, &format!("ERR class not found: {}", spec.class));
         return;
     }
     let methods = matching_methods(jvmti, klass, &spec.method, spec.sig.as_deref());
     if methods.is_empty() {
         jni!(env, DeleteLocalRef)(env, klass);
+        loge(&format!("PROBE_ADD {}.{}: method not found", spec.class, spec.method));
         send_line(fd, &format!("ERR method not found: {}.{}", spec.class, spec.method));
         return;
     }
