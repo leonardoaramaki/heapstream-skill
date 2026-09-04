@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Regenerate bridge.dex from java/dev/heapstream/HsBridge.java.
 # Needs javac (JDK 8+) and d8 from the Android SDK build-tools.
-# The committed bridge.dex must match this script's output (CI checks).
+# The committed bridge.dex must define the same classes/methods as this
+# script's output; CI checks that with check_bridge.sh.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 

@@ -40,12 +40,10 @@ jobs:
         working-directory: jvmti
         run: cargo test --locked
 
+      # Definitions (classes, methods, signatures) via dexdump, not bytes: different
+      # d8 versions lay the same source out differently.
       - name: bridge.dex matches its Java source
-        run: |
-          cp jvmti/native/bridge.dex /tmp/bridge.committed.dex
-          jvmti/native/gen_bridge.sh
-          cmp /tmp/bridge.committed.dex jvmti/native/bridge.dex \
-            || { echo "jvmti/native/bridge.dex is stale: run jvmti/native/gen_bridge.sh and commit"; exit 1; }
+        run: jvmti/native/check_bridge.sh
 
   # ---------------------------------------------------------------------------
   # Skill manifest sanity: package.json parses, SKILL.md has valid frontmatter,
