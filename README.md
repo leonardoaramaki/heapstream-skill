@@ -148,6 +148,17 @@ coroutine slices, Room/SQLite, OkHttp, RecyclerView binds, Compose state
 writes, startup — and `--target` probes anything else. Debuggable builds
 only; numbers are relative to the build you probe, not to release.
 
+Two habits make probe sessions productive. Run a **discovery pass** before
+targeting Compose code: `--preset compose-discover` lists every composable as
+it composes, by function and file, so the second pass targets the ones that
+actually run. And **drive the app during the window**: a probe records what
+the app does, so an idle screen yields zero events; start the command, then
+scroll, open, switch. The report says so when nothing was exercised.
+
+Everything a probe can tell you is measured on the way *out* of a call, so a
+slow-call stack names who called it, not what it did inside. To split a slow
+frame, probe the callees (measure, layout, draw, recompose) in a second run.
+
 ### 3. "What grew during this flow?" — snapshot diffs
 
 ```bash
@@ -234,7 +245,8 @@ API). See "Project extensions" in [`SKILL.md`](SKILL.md).
 | `heapstream` | CLI shim — builds `cli/` on first use, then execs it |
 | `cli/` | Rust CLI (clap + [ratatui](https://ratatui.rs)) — every command above |
 | `jvmti/` | the native agent — Rust cdylib over a hand-written JVMTI FFI, plus LSPlant/Dobby (git submodules under `jvmti/third_party/`) linked in statically for probes |
-| `cli/presets/` | probe presets (TOML): jank, looper, coroutines, db, network, lists, compose, startup |
+| `cli/presets/` | probe presets (TOML): jank, looper, coroutines, db, network, lists, compose, compose-discover, startup |
+| `jvmti/test/` | device smoke test for the probe engine and a Gradle-free debuggable fixture app (`fixture/build_fixture.sh`) |
 | `core/recipes/` | pattern guides: leaks, StateFlow, collections, Hilt, serialization, performance probes, Compose |
 | `SKILL.md` | the Claude Code playbook |
 
@@ -258,3 +270,13 @@ API). See "Project extensions" in [`SKILL.md`](SKILL.md).
   cannot install its jmethodID remapping hook (it says so in `adb logcat -s
   heapstream`), hooks are left in place as disabled pass-throughs until the
   app restarts, because removing them would crash the app.
+- One probed app per device at a time: the agent listens on a single
+  abstract socket name, so a second app with the agent loaded cannot bind.
+  Force-stop the first app (the fixture, typically) before attaching to
+  another.
+- Framework methods that ART inlined into their callers never fire; the
+  report lists them under "no hits". Re-run with `--deopt-caller
+  Class.method` on the caller a stack shows.
+- Building the agent from source needs NDK r29, CMake ≥ 3.28 and Ninja
+  (LSPlant is C++23 with C++20 modules). Prebuilts from releases avoid all
+  of it.

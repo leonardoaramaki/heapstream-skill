@@ -14,6 +14,7 @@ pub const EMBEDDED: &[(&str, &str)] = &[
     ("network", include_str!("../presets/network.toml")),
     ("lists", include_str!("../presets/lists.toml")),
     ("compose", include_str!("../presets/compose.toml")),
+    ("compose-discover", include_str!("../presets/compose-discover.toml")),
     ("startup", include_str!("../presets/startup.toml")),
 ];
 

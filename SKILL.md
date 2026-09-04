@@ -53,12 +53,14 @@ batch) or **Compose-unstable** (stabilize the model class). Read
 | Screen slow to open | `--preset startup --preset db --preset network` | the largest gap in the startup timeline; main-thread queries/requests |
 | ANR / frozen UI / "app hangs" | `--preset looper --preset coroutines` | the slowest main-looper message (target + callback class) or coroutine slice (continuation class names the launching function) |
 | Battery / CPU drain | `--preset coroutines --preset network` | high call rates off the main thread, repeated requests |
+| "Which composables are even running on this screen?" | `--preset compose-discover --format jsonl --duration 60` | a histogram of composable names from `sourceInformation`; feed the app-level ones to `--target` |
 | Recomposition storm / Compose slow | `--preset compose --target <pkg>.FooScreenKt.FooScreen …` | unstable parameters, state writes per frame. See `core/recipes/compose-perf.md`. |
 | "It does the same work over and over" | `--preset db --preset network` + `--target` | Redundant: high count, few distinct argument fingerprints |
 | Unknown hotspot / "time this method" | `--target Class.method [--slow-ms N] [--alloc]` | wall vs CPU (blocked or compute), p99, exclusive time when callees are probed too |
 
 Workflow for any row: run `probe` once for a scoped `--duration` while the
-user drives the flow (tell them what to do and when), read the ranked list,
+user drives the flow (tell them what to do and when; an idle app yields zero
+events, and the report says so), read the ranked list,
 then re-run with `--target` on the top entries and their helpers to get
 exclusive time. Report each bottleneck with its class, its evidence (wall/CPU
 ratio, p99, redundancy %, bytes/call, the rendered argument or stack) and the

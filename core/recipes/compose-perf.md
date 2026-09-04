@@ -6,6 +6,26 @@ Compose cannot prove stable (so every recomposition re-runs everything that
 reads it), or state being written more often than the screen can render.
 The `compose` preset plus probes on your own composables show all three.
 
+## Find the composables first
+
+You rarely know which composable functions matter on a screen you didn't
+write. Debuggable Compose builds call
+`androidx.compose.runtime.ComposerKt.sourceInformation(composer, info)` for
+every composable as it composes, with `info` shaped like
+`C(FunctionName)P(params)…:File.kt#hash`. Probing that one method for a
+minute gives a histogram of what is really on screen:
+
+```bash
+<skill>/heapstream probe <pkg> --preset compose-discover --format jsonl --duration 60 > discover.jsonl
+```
+
+Group the `args` text by its `C(...)` name (or by `argsfp`) and count; the
+file name after the colon maps to the `…Kt` class (`Foo.kt` → `…FooKt`) for
+the `--target` list of the second pass. Compose's own internals (LazyLayout
+item factories, `CompositionLocalProvider`, `AnimatedVisibility`) will top
+the list; skip those and take the app-level entries. This is the "which
+composables are hot" answer; the targeted pass below answers "why".
+
 ## Run it
 
 ```bash

@@ -1,0 +1,12 @@
+name = "compose-discover"
+description = "Discovery pass: every composable as it composes, by name. Debuggable Compose builds call ComposerKt.sourceInformation(composer, \"C(Name)…:File.kt\") for each composable; probing it for a minute yields a histogram of what is actually on screen, so the hottest ones can be targeted with --preset compose --target in a second pass."
+report = "histogram"
+
+[[target]]
+class = "androidx.compose.runtime.ComposerKt"
+method = "sourceInformation"
+label = "composition"
+slow_ms = 0
+fingerprint = true
+argsfp = true
+show_args = [ { index = 1, as = "string", name = "info" } ]
